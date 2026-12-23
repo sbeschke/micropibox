@@ -94,8 +94,8 @@ expect_contains 'switching providers on an existing sandbox warns' \
 expect_eq 'openrouter auth placeholder names its own secret' \
   '{"openrouter":{"type":"api_key","key":"$$MSB_OPENROUTER_API_KEY"}}' \
   "$(tr -d '[:space:]' <"$state/config/auth.json")"
-expect_contains 'openrouter models.json replaces the model list' \
-  '"id": "anthropic/claude-sonnet-4.5"' "$state/config/models.json"
+expect_eq 'a preset without models.json lets pi supply the catalog' \
+  '{}' "$(cat "$state/config/models.json")"
 expect_match 'openrouter secret is allow-listed for openrouter.ai' \
   '^      - "openrouter\.ai"$' "$state/Sandboxfile"
 if grep -Fq INFERENCE_COOP "$state/Sandboxfile"; then
@@ -164,9 +164,9 @@ expect_fail 'malformed provider.conf is rejected' \
 mkdir -p "$custom/nomodels"
 printf 'PROVIDER_LABEL=x\nPROVIDER_AUTH_ID=x\nPROVIDER_SECRET_NAME=X_KEY\nPROVIDER_GATEWAY_HOST=x.example\nPROVIDER_CHECK_URL=https://x.example/v1/models\n' \
   >"$custom/nomodels/provider.conf"
-expect_fail 'missing models.json is rejected' \
-  'models.json is missing' env MICROPIBOX_PROVIDERS_DIR="$custom" \
-  "$PROG" --dry-run --provider nomodels --workdir "$PROJECT"
+MICROPIBOX_PROVIDERS_DIR="$custom" render --provider nomodels
+expect_eq 'a provider without models.json renders an empty catalog' \
+  '{}' "$(cat "$state/config/models.json")"
 
 mkdir -p "$custom/inject"
 printf 'PROVIDER_LABEL=x\nPROVIDER_AUTH_ID=x\nPROVIDER_SECRET_NAME="X; touch /tmp/pwned"\nPROVIDER_GATEWAY_HOST=x.example\nPROVIDER_CHECK_URL=https://x.example/v1/models\n' \
@@ -175,6 +175,182 @@ printf '{}\n' >"$custom/inject/models.json"
 expect_fail 'a secret name with shell metacharacters is rejected' \
   'PROVIDER_SECRET_NAME' env MICROPIBOX_PROVIDERS_DIR="$custom" \
   "$PROG" --dry-run --provider inject --workdir "$PROJECT"
+
+
+# --- pi provider presets ---------------------------------------------------
+render --provider anthropic
+expect_match 'anthropic substitutes the key into x-api-key' \
+  '^        - "x-api-key"$' "$state/Sandboxfile"
+expect_contains 'anthropic checks the key with x-api-key' \
+  'PROVIDER_CHECK_MODE=x-api-key' "$state/config/provider.env"
+expect_contains 'anthropic check url is versioned' \
+  'PROVIDER_CHECK_URL=https://api.anthropic.com/v1/models' "$state/config/provider.env"
+expect_eq 'anthropic auth.json names the preset auth id' \
+  '{"anthropic":{"type":"api_key","key":"$$MSB_ANTHROPIC_API_KEY"}}' \
+  "$(tr -d '[:space:]' <"$state/config/auth.json")"
+
+render --provider google
+expect_match 'google substitutes the key into x-goog-api-key' \
+  '^        - "x-goog-api-key"$' "$state/Sandboxfile"
+expect_contains 'google checks the key with x-goog-api-key' \
+  'PROVIDER_CHECK_MODE=google' "$state/config/provider.env"
+
+render --provider groq
+expect_match 'a bearer preset keeps the authorization header' \
+  '^        - "authorization"$' "$state/Sandboxfile"
+if grep -Fq 'x-goog-api-key' "$state/Sandboxfile"; then
+  nope 'bearer preset does not inherit another header' 
+else
+  ok 'bearer preset does not inherit another header'
+fi
+
+# An OAuth provider holds no host secret at all.
+render --provider openai-codex
+if grep -Fq 'secrets:' "$state/Sandboxfile"; then
+  nope 'oauth provider renders no secrets block' "$(grep -A3 'secrets:' "$state/Sandboxfile")"
+else
+  ok 'oauth provider renders no secrets block'
+fi
+expect_eq 'oauth provider renders an empty auth.json' \
+  '{}' "$(tr -d '[:space:]' <"$state/config/auth.json")"
+expect_contains 'oauth provider tells the guest how it authenticates' \
+  'PROVIDER_AUTH_KIND=oauth' "$state/config/provider.env"
+if [ "$(dash -c ". $state/config/provider.env && printf %s \"\$PROVIDER_AUTH_KIND\"")" = oauth ]; then
+  ok 'dash reads the oauth provider.env'
+else
+  nope 'dash reads the oauth provider.env'
+fi
+
+expect_fail 'a provider that needs extra host config is refused' \
+  'needs more than one API key' "$PROG" --dry-run --provider azure --workdir "$PROJECT"
+expect_fail 'oauth providers have no key to store' \
+  'authenticates with a browser login' \
+  "$PROG" --store-key --provider openai-codex
+
+list=$(MICROPIBOX_PROVIDERS_DIR=$REPO_ROOT/guest/providers "$PROG" --list-providers 2>/dev/null)
+case $list in
+  *openai-codex*) ok 'list includes the oauth preset' ;;
+  *) nope 'list includes the oauth preset' ;;
+esac
+case $list in
+  *anthropic*) ok 'list includes the pi key presets' ;;
+  *) nope 'list includes the pi key presets' ;;
+esac
+case $list in
+  *'keyring service moonshotai'*) ok 'list shows a shared keyring item' ;;
+  *) nope 'list shows a shared keyring item' ;;
+esac
+
+# Every bundled preset parses and is either usable or explicitly refused.
+preset_failures=''
+for conf in "$REPO_ROOT"/guest/providers/*/provider.conf; do
+  preset=${conf%/provider.conf}
+  preset=${preset##*/}
+  [ "$preset" = inference-coop ] && continue
+  if ! out=$("$PROG" --dry-run --provider "$preset" --workdir "$PROJECT" 2>&1); then
+    case $out in
+      *'needs more than one API key'* | *'authenticates with a browser login'*) ;;
+      *) preset_failures="$preset_failures $preset: $out" ;;
+    esac
+  fi
+done
+if [ -z "$preset_failures" ]; then
+  ok 'every bundled preset renders or is refused with an explanation'
+else
+  nope 'every bundled preset renders or is refused with an explanation' "$preset_failures"
+fi
+
+# --- interactive registration ---------------------------------------------
+FAKEBIN=$TMP/bin
+mkdir -p "$FAKEBIN"
+cat >"$FAKEBIN/secret-tool" <<'EOF'
+#!/bin/sh
+# Minimal Secret Service stand-in: one file per "service" attribute.
+dir=$HOME/.fake-keyring
+cmd=$1
+shift
+service=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --label=* | service=*) shift ;;
+    service)
+      service=$2
+      shift 2
+      ;;
+    *) shift ;;
+  esac
+done
+[ -n "$service" ] || exit 2
+case $cmd in
+  store)
+    mkdir -p "$dir" || exit 1
+    cat >"$dir/$service"
+    ;;
+  lookup)
+    [ -f "$dir/$service" ] || exit 1
+    cat "$dir/$service"
+    ;;
+  clear) rm -f "$dir/$service" ;;
+  *) exit 2 ;;
+esac
+EOF
+cat >"$FAKEBIN/curl" <<'EOF'
+#!/bin/sh
+# Offline: the key check is inconclusive and the model list cannot be fetched.
+exit 7
+EOF
+chmod +x "$FAKEBIN/secret-tool" "$FAKEBIN/curl"
+export HOME=$TMP/home
+mkdir -p "$HOME"
+
+reg() { PATH="$FAKEBIN:$PATH" "$PROG" --register-provider "$@"; }
+reg_provider() { reg -p "$1"; }
+
+# Registering a bundled preset stores its key under that provider's own item.
+printf 'sk-ant-test-1234\nsk-ant-test-1234\n' | reg_provider anthropic >/dev/null 2>"$TMP/reg.err"
+expect_eq 'registering a preset stores the key per provider' \
+  'sk-ant-test-1234' "$(cat "$HOME/.fake-keyring/anthropic" 2>/dev/null)"
+expect_contains 'registering a preset reports where the key went' \
+  'service=anthropic' "$TMP/reg.err"
+
+# A custom provider is written outside the checkout and can be launched.
+printf '0\nacme\nAcme LLM\nhttps://llm.acme.test/v1\nacme\n\n\nnone\nopenai-completions\nacme-key-99\nacme-key-99\nfast,smart\n' \
+  | reg >/dev/null 2>"$TMP/custom.err"
+regdir=$MICROPIBOX_HOME/providers/acme
+if [ -f "$regdir/provider.conf" ] && [ -f "$regdir/models.json" ]; then
+  ok 'custom registration writes the definition outside the checkout'
+else
+  nope 'custom registration writes the definition outside the checkout' "$(cat "$TMP/custom.err")"
+fi
+expect_contains 'custom provider.conf carries the base url' \
+  'PROVIDER_BASE_URL="https://llm.acme.test/v1"' "$regdir/provider.conf"
+expect_contains 'custom provider.conf carries the secret name' \
+  'PROVIDER_SECRET_NAME="ACME_API_KEY"' "$regdir/provider.conf"
+expect_contains 'custom provider.conf carries the check mode' \
+  'PROVIDER_CHECK_MODE="none"' "$regdir/provider.conf"
+expect_contains 'custom models.json lists the ids' \
+  '{ "id": "fast" },' "$regdir/models.json"
+expect_eq 'custom registration stores the key under the provider name' \
+  'acme-key-99' "$(cat "$HOME/.fake-keyring/acme" 2>/dev/null)"
+
+render --provider acme
+expect_contains 'a registered provider is found without extra setup' \
+  'PROVIDER_NAME=acme' "$state/config/provider.env"
+expect_match 'a registered provider is allow-listed by its host' \
+  '^      - "llm\.acme\.test"$' "$state/Sandboxfile"
+
+expect_fail 'a registered name cannot shadow a bundled preset' \
+  'already exists' sh -c "printf '0\ninference-coop\n' | PATH='$FAKEBIN:$PATH' '$PROG' --register-provider"
+
+out=$(reg_provider openai-codex 2>&1)
+case $out in
+  *'logs in inside the sandbox'*) ok 'registering an oauth provider explains the login' ;;
+  *) nope 'registering an oauth provider explains the login' "$out" ;;
+esac
+expect_fail 'registering a manual provider explains what it needs' \
+  'needs more than one API key' reg_provider azure
+expect_fail 'registration rejects an unusable key' \
+  'nothing stored' sh -c "printf 'bad key with spaces\nbad key with spaces\n' | PATH='$FAKEBIN:$PATH' '$PROG' --register-provider -p anthropic"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

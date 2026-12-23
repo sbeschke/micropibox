@@ -4,9 +4,10 @@
 # host project directory (mounted at /workspace) and the selected model provider
 # and hands the result to `msb run`. Edit this template, not a rendered copy.
 #
-# The host must export the provider's key variable (bin/micropibox does) so that
-# microsandbox can resolve the secret placeholder inside the guest.
-# provider: @@PROVIDER_NAME@@ (@@PROVIDER_LABEL@@)
+# For key providers the host must export the provider's key variable
+# (bin/micropibox does) so that microsandbox can resolve the secret placeholder
+# inside the guest; providers that log in with /login get no secrets block.
+# provider: @@PROVIDER_NAME@@ (@@PROVIDER_LABEL@@, @@PROVIDER_AUTH_ID@@)
 image: "node:24.24.0-bookworm"
 cpus: 4
 memory: "4G"
@@ -30,17 +31,9 @@ ports:
 
 network: public
 
-# The provider key stays on the host. microsandbox injects the placeholder
-# $MSB_@@SECRET_NAME@@ into the guest and substitutes the real value only in
-# Authorization headers sent to @@GATEWAY_HOST@@.
-secrets:
-  @@SECRET_NAME@@:
-    allow:
-      - "@@GATEWAY_HOST@@"
-    substitution:
-      headers: true
-      header_fields:
-        - "authorization"
+# Generated per provider kind: a microsandbox secret whose placeholder the
+# guest holds, or a comment for providers without a host key.
+@@SECRETS_BLOCK@@
 
 patches:
   - mkdir: { path: "/root/.pi-web", mode: "0755" }

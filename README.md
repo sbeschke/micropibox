@@ -38,7 +38,8 @@ in the desktop keyring — never in a dotfile, shell history, or the project tre
 
 ```sh
 micropibox --store-key                            # inference.coop (the default)
-micropibox --provider openrouter --store-key      # or another provider
+micropibox --provider openrouter --store-key      # or a bundled preset
+micropibox --register-provider                    # pick one from a list instead
 ```
 
 Then, from inside any project directory:
@@ -57,7 +58,7 @@ the services and prints a short summary:
 [micropibox] sandbox "my-project" is ready
 [micropibox]   PI WEB    http://127.0.0.1:8504
 [micropibox]   beads-ui  http://127.0.0.1:3000
-[micropibox]   provider  inference.coop (inference-coop)
+[micropibox]   provider  inference.coop (inference-coop, key)
 [micropibox]   workspace /workspace (your mounted project)
 [micropibox]   logs      /root/.pi-web/logs  |  stop: /root/.pi-web/stop-manual.sh
 ```
@@ -87,6 +88,7 @@ Other options:
 ```sh
 micropibox --dry-run          # render the definition, print the msb command, start nothing
 micropibox --provider NAME    # use another model provider (see Providers below)
+micropibox --register-provider # pick a provider and store its key (also: custom)
 micropibox --list-providers   # what can be selected, and where each key lives
 micropibox --check-key        # ask the provider whether the key (keyring or env) works
 micropibox --forget-key       # delete the stored API key (do this before rotating)
@@ -102,27 +104,53 @@ A sandbox is configured for exactly one model provider. A provider is a
 directory of metadata, so nothing about a provider is hardcoded in the launcher:
 
 - `provider.conf` — sourced by `micropibox`: the label, pi's provider id, the
-  base URL, the microsandbox secret name, the only host the key may be sent to,
-  and the keyring service/prefix for that key.
-- `models.json` — pi's model list for the provider, copied into the guest.
+  auth kind, the base and check URLs, the microsandbox secret name and the
+  header fields the key is substituted into, the only host the key may be sent
+  to, and the keyring service/prefix for that key.
+- `models.json` — optional. If present it is pi's model list for the provider
+  and is copied into the guest verbatim; if absent, pi uses its own built-in
+  catalog for that provider, which stays current with pi. Only `inference-coop`
+  pins a list (it is not a pi built-in).
 
-Two providers ship in `guest/providers/`: `inference-coop` (the default) and
-`openrouter`. `micropibox --list-providers` prints them together with the
-keyring service and environment variable each one uses:
+### Presets
+
+`guest/providers/` ships a preset for every provider pi supports. The presets
+are generated from pi's own provider registry (`tools/gen-provider-presets.mjs`),
+so a preset uses the same provider id, API-key variable and endpoint pi does.
+They fall into the same three kinds pi has:
+
+| kind | micropibox |
+| ---- | ---------- |
+| API key | the key lives in the host keyring and reaches the guest only as a microsandbox placeholder; it is checked before launch |
+| browser login | no host key at all: the sandbox gets no secret, and you run `/login <provider>` inside pi, where the credential stays for the life of the sandbox |
+| extra host config | listed for parity with pi but refused with an explanation, because pi needs more than one host value (Azure endpoint, AWS credential chain, Vertex project/location, Cloudflare account/gateway ids, TypeSafe decision models) |
+
+The presets are generated, not hand-written: after a pi update that adds or
+renames a provider, run `node tools/gen-provider-presets.mjs` from the
+pi-coding-agent package directory. The script reads pi's provider registry,
+fails on a provider its overlay does not describe (and on an overlay entry pi
+dropped), and rewrites `guest/providers/*/provider.conf` only.
+
+`micropibox --list-providers` prints them all with the variable each key comes
+from (abridged):
 
 ```
-inference-coop (default)
-  label:   inference.coop
-  baseUrl: https://gateway.inference.coop/v1
-  key:     keyring service inference-coop, environment INFERENCE_COOP_API_KEY
-openrouter
-  label:   OpenRouter
-  baseUrl: https://openrouter.ai/api/v1
-  key:     keyring service openrouter, environment OPENROUTER_API_KEY
+Providers (search order: /path/to/micropibox/guest/providers:/home/you/.local/state/micropibox/providers)
+  key    anthropic                Anthropic                env ANTHROPIC_API_KEY, key check via x-api-key
+  key    deepseek                 DeepSeek                 env DEEPSEEK_API_KEY
+  key    google                   Google                   env GEMINI_API_KEY, key check via google
+  key    inference-coop (default) inference.coop           env INFERENCE_COOP_API_KEY
+  key    openrouter               OpenRouter               env OPENROUTER_API_KEY
+  ...
+  oauth  openai-codex             OpenAI Codex             browser login: run /login openai-codex in the sandbox
+  manual azure                    Azure                    needs AZURE_OPENAI_API_KEY plus AZURE_OPENAI_BASE_URL (or AZURE_OPENAI_RESOURCE_NAME)
 ```
 
-Each provider has its own keyring item, so keys never collide and only the
-selected provider's secret is configured in the sandbox:
+Each provider has its own keyring item, so keys never collide, and only the
+selected provider's secret is configured in the sandbox. (The only exceptions
+are the pairs pi authenticates with one shared credential,
+`moonshotai`/`moonshotai-cn` and `opencode`/`opencode-go`: they share a keyring
+item, which `--list-providers` shows.)
 
 ```sh
 micropibox --provider openrouter --store-key   # keyring item: service=openrouter
@@ -133,16 +161,76 @@ micropibox --provider openrouter               # launch with that provider
 and `KEY_CHECK_URL` the endpoint the key check queries. `MICROPIBOX_PROVIDER`
 sets the default provider when `--provider` is not given.
 
-### Adding a provider without editing the checkout
+### Registering a provider
 
-A provider needs two files. Keep them in a directory of your own and point
+`micropibox --register-provider` is the interactive path: it lists every
+provider (0 is `custom`), stores the chosen provider's key and, for `custom`,
+writes the definition outside the checkout.
+
+```
+$ micropibox --register-provider
+Provider to register:
+   0) custom (own base URL, auth id and models)
+   1) ant-ling                     env ANT_LING_API_KEY
+   ...
+  11) openrouter                   env OPENROUTER_API_KEY
+   ...
+  38) openai-codex                 browser login: run /login openai-codex in the sandbox
+   ...
+number or name: 11
+OpenRouter API key (input hidden):
+confirm by pasting it again:
+micropibox: OpenRouter accepts the key (https://openrouter.ai/api/v1/models)
+micropibox: stored the OpenRouter key in the keyring (service=openrouter)
+```
+
+The key is checked against the provider before it is stored, so a rejected key
+never reaches the keyring (providers without a key-check route are stored
+unchecked, with a note). `micropibox --register-provider -p NAME` skips the
+menu; `--provider NAME --store-key` is the same store-and-check flow without it.
+Picking a browser-login provider explains `/login` instead of asking for a key,
+and picking an "extra host config" provider prints what pi needs.
+
+Choosing `0` (`custom`) asks for the fields a provider directory needs and
+writes it to `~/.local/state/micropibox/providers/<name>/`, outside the
+checkout:
+
+```
+provider name (lowercase letters, digits, -): mycorp
+human-readable label [mycorp]: My Corp LLM
+base URL (the endpoint pi should call, e.g. https://llm.example.com/v1): https://llm.example.com/v1
+pi auth id (keys auth.json and models.json) [mycorp]:
+key environment variable (created by microsandbox) [MYCORP_API_KEY]:
+required key prefix (empty for none):
+key check mode (bearer, x-api-key, google, none) [bearer]:
+pi API style (openai-completions, anthropic-messages, google-generative-ai) [openai-completions]:
+My Corp LLM API key (input hidden):
+confirm by pasting it again:
+```
+
+Then micropibox probes `<base URL>/models` with the stored key and writes the
+ids it finds into `models.json`; if the provider has no listing route, it asks
+for comma-separated ids instead. Registered providers are searched after
+`MICROPIBOX_PROVIDERS_DIR` (or after the bundled presets when that is unset), so
+a registration never shadows a preset, and a colliding name is refused. A
+registered provider is an ordinary directory: edit `provider.conf` or
+`models.json` by hand, re-register the key with `--store-key`, and launch with
+`micropibox --provider mycorp`.
+
+`provider.conf` is sourced as shell, so only point `MICROPIBOX_PROVIDERS_DIR` at
+directories you trust. `micropibox` validates the fields before rendering: ids,
+the secret name, the host, the header fields and the URLs have fixed character
+sets because they end up in YAML, JSON and a guest shell file.
+
+### Adding a provider by hand
+
+Without the form, put the two files in a directory of your own and point
 `MICROPIBOX_PROVIDERS_DIR` at it (colon-separated, searched in order; the first
-match wins, so a directory placed first can also override a bundled provider):
+match wins, so a directory placed first can also override a bundled preset):
 
 ```sh
 mkdir -p ~/.config/micropibox/providers/mycorp
 $EDITOR ~/.config/micropibox/providers/mycorp/provider.conf
-$EDITOR ~/.config/micropibox/providers/mycorp/models.json
 export MICROPIBOX_PROVIDERS_DIR=~/.config/micropibox/providers
 micropibox --provider mycorp --store-key
 micropibox --provider mycorp
@@ -158,17 +246,15 @@ PROVIDER_SECRET_NAME="MYCORP_API_KEY"           # microsandbox secret + env vari
 PROVIDER_GATEWAY_HOST="llm.example.com"         # the only host the key is sent to
 ```
 
-Everything else is optional: `PROVIDER_CHECK_URL`, `PROVIDER_KEY_SERVICE`
-(default: the provider name), `PROVIDER_KEY_ENV` (default:
-`PROVIDER_SECRET_NAME`), `PROVIDER_KEY_LABEL` (default: `"<label> API key"`)
-and `PROVIDER_KEY_PREFIX` (default: `sk-`, the prefix a usable key must have).
-`models.json` is a normal pi model file (`{"providers": { ... }}`); it is copied
-verbatim into the guest.
-
-`provider.conf` is sourced as shell, so only point `MICROPIBOX_PROVIDERS_DIR` at
-directories you trust. `micropibox` validates the fields before rendering: ids,
-the secret name, the host and the URLs have fixed character sets because they
-end up in YAML, JSON and a guest shell file.
+Everything else is optional: `PROVIDER_AUTH_KIND` (`key`, `oauth` or `manual`,
+default `key`), `PROVIDER_CHECK_URL`, `PROVIDER_CHECK_MODE` (`bearer`,
+`x-api-key`, `google` or `none`, default `bearer`), `PROVIDER_SECRET_HEADERS`
+(space-separated header fields the placeholder is substituted into, default
+`authorization`), `PROVIDER_KEY_SERVICE` (default: the provider name),
+`PROVIDER_KEY_ENV` (default: `PROVIDER_SECRET_NAME`), `PROVIDER_KEY_LABEL`
+(default: `"<label> API key"`) and `PROVIDER_KEY_PREFIX` (default: empty, i.e.
+no prefix check). `models.json` is a normal pi model file
+(`{"providers": { ... }}`) and is optional.
 
 microsandbox applies a definition when it creates a sandbox, so switching
 provider means removing the existing sandbox and launching again (see below).
@@ -176,9 +262,10 @@ provider means removing the existing sandbox and launching again (see below).
 ## How it works
 
 `bin/micropibox` renders `Sandboxfile.in` for the current project into
-`~/.local/state/micropibox/<name>/` (definition + guest config, including the
-selected provider's `models.json`, pi's credential placeholder and the guest-side
-`provider.env`), then runs `msb run --file … --name …`. The guest's `~/.bashrc` calls
+`~/.local/state/micropibox/<name>/` (definition + guest config: the provider's
+`models.json` or an empty catalog for pi's built-ins, pi's credential
+placeholder, and the guest-side `provider.env`), then runs
+`msb run --file … --name …`. The guest's `~/.bashrc` calls
 `/root/.pi-web/boot.sh`, which provisions on first boot, starts PI WEB and
 beads-ui, waits for both ports, prints the summary, and returns to bash.
 Provisioning and startup output is streamed to that console while it runs (a
@@ -189,7 +276,8 @@ after the summary is written to the log only. `boot.sh` honours
 run it themselves, e.g. `MICROPIBOX_QUIET=1 /root/.pi-web/boot.sh`.
 
 - Sandbox state: `~/.local/state/micropibox/<name>/` (`MICROPIBOX_HOME`
-  overrides the root).
+  overrides the root). Providers registered with `--register-provider` live in
+  `~/.local/state/micropibox/providers/<name>/`.
 - Guest logs: `/root/.pi-web/logs/` (`bootstrap.log`, `autostart.log`, `web.log`,
   `sessiond.log`, `beads-ui.log`, and `credential-check.json` with the last
   provider response to the boot-time key check). `bootstrap.log` and
@@ -202,18 +290,19 @@ only when it creates a sandbox. After editing `Sandboxfile.in`, `guest/…` or a
 provider, or after switching `--provider`, remove the existing sandbox with
 microsandbox and launch again.
 
-The provider rendering has offline smoke tests (no sandbox, no key):
-`bash tests/providers.sh`.
+The provider rendering, the presets and the registration flow have offline
+smoke tests (no sandbox, no key, a stub `secret-tool`): `bash tests/providers.sh`.
 
 ## Secrets
 
-- Only the selected provider's key is configured, so a sandbox holds one secret.
-  The real key exists only in the host keyring and in the environment of the
-  `msb` process. Inside the guest, the provider's variable (for the default
-  provider `INFERENCE_COOP_API_KEY`) is the literal placeholder
-  `$MSB_INFERENCE_COOP_API_KEY`; microsandbox substitutes the real value only
-  into `Authorization` headers bound for the provider's host
-  (`gateway.inference.coop`).
+- Only the selected provider's key is configured, so a sandbox holds one secret —
+  and a browser-login provider holds none. The real key exists only in the host
+  keyring and in the environment of the `msb` process. Inside the guest, the
+  provider's variable (for the default provider `INFERENCE_COOP_API_KEY`) is the
+  literal placeholder `$MSB_INFERENCE_COOP_API_KEY`; microsandbox substitutes
+  the real value only into the provider's header fields (`authorization` for
+  bearer providers, `x-api-key` or `x-goog-api-key` where pi uses those) and only
+  on requests to the provider's host (`gateway.inference.coop` by default).
 - pi's credential is generated into `/root/.pi/agent/auth.json` as
   `$$MSB_INFERENCE_COOP_API_KEY` (the provider's secret name, from
   `provider.conf`). The `$$` escapes pi's own `$NAME` interpolation, so pi sends
@@ -221,10 +310,11 @@ The provider rendering has offline smoke tests (no sandbox, no key):
   the guest rootfs (not in `/workspace`) and contains no secret.
 - Set the provider's key variable to a real value in the environment to bypass
   the keyring (e.g. CI): `INFERENCE_COOP_API_KEY`, `OPENROUTER_API_KEY`, or
-  whatever `provider.conf` names. The variable only wins when it holds a usable
-  key (starts with the provider's prefix, no whitespace, not a placeholder);
-  otherwise `micropibox` prints why it ignored it and falls back to the keyring,
-  so a stale export in your shell cannot shadow a key you just stored.
+  whatever `--list-providers` names. The variable only wins when it holds a
+  usable key (matches the provider's prefix when it declares one, no whitespace,
+  not a placeholder); otherwise `micropibox` prints why it ignored it and falls
+  back to the keyring, so a stale export in your shell cannot shadow a key you
+  just stored.
 - Never commit a key. If a key may have been exposed, rotate it.
 
 ### Rotating or fixing the key
@@ -257,8 +347,7 @@ summary, so a 401 in pi is reported as *which* half broke:
   ignore an unusable variable and read the keyring anyway. A key exported from a
   dotfile is a leak; rotate it and keep it only in the keyring.
 - Host check passes but the guest check fails: the sandbox holds an older key,
-  or microsandbox did not substitute the placeholder into the `Authorization`
-  header. Recreate the sandbox first; if the guest check still fails with the
+  or microsandbox did not substitute the placeholder into the provider's header. Recreate the sandbox first; if the guest check still fails with the
   same message, substitution is not happening and pi should not rely on it
   (`/root/.pi/agent/auth.json` can temporarily hold the real key instead).
 - Both pass but pi still returns 401: inspect
@@ -270,3 +359,6 @@ summary, so a 401 in pi is reported as *which* half broke:
 
 - Host ports are fixed (3000, 8504), so run one sandbox at a time per host.
 - One provider per sandbox; switching providers means recreating the sandbox.
+- Providers pi authenticates with more than one host value (Azure, Bedrock,
+  Vertex, Cloudflare, TypeSafe, Google AI Ultra) are listed but not configurable
+  yet; `--register-provider` offers `custom` for the single-endpoint case.

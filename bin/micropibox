@@ -10,17 +10,21 @@
 # API key is read from the desktop keyring (or the environment) and reaches the
 # guest only as a microsandbox secret placeholder. A provider is a directory of
 # metadata (guest/providers/<name>/), so adding one needs no change to this
-# script.
+# script; `--register-provider` writes such a directory for a provider that pi
+# does not ship.
 set -euo pipefail
 
 PROG=${0##*/}
 REPO_ROOT=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)
 
 DEFAULT_PROVIDER=inference-coop
-# Colon-separated list, searched in order; the first match wins. Extra
-# directories let a provider live outside the checkout.
-PROVIDERS_DIR=${MICROPIBOX_PROVIDERS_DIR:-$REPO_ROOT/guest/providers}
 STATE_ROOT=${MICROPIBOX_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/micropibox}
+# Providers registered with --register-provider live outside the checkout.
+REGISTERED_PROVIDERS_DIR=$STATE_ROOT/providers
+# Colon-separated list, searched in order; the first match wins. Extra
+# directories let a provider live outside the checkout; registered providers are
+# always searched last, so a registered name can never shadow a bundled preset.
+PROVIDERS_DIR="${MICROPIBOX_PROVIDERS_DIR:-$REPO_ROOT/guest/providers}:$REGISTERED_PROVIDERS_DIR"
 GUEST_WORKDIR=/workspace
 BEADS_PORT=3000
 PI_WEB_PORT=8504
@@ -43,6 +47,9 @@ Options:
   -n, --name NAME      sandbox name (default: derived from the workdir)
   -w, --workdir DIR    host directory to mount at $GUEST_WORKDIR (default: \$PWD)
   -p, --provider NAME  model provider to configure (default: $DEFAULT_PROVIDER)
+  -r, --register-provider
+                       choose a provider (or "custom"), store its key in the
+                       keyring, and add a definition for "custom" providers
       --list-providers list the available providers and exit
       --dry-run        render the sandbox definition, print it, start nothing
       --check-key      check the key (keyring or environment) against the provider and exit
@@ -53,15 +60,18 @@ Options:
 
 Anything after "--" is passed through to \`msb run\` unchanged.
 
-Every keyring item is per provider, so providers do not share or overwrite keys.
+Every keyring item is per provider; the two pairs pi authenticates with one
+credential (see --list-providers) share an item, nothing else does.
 
 Environment:
   MICROPIBOX_HOME        per-sandbox state root (default: \$XDG_STATE_HOME/micropibox,
-                         normally ~/.local/state/micropibox)
+                         normally ~/.local/state/micropibox); custom providers are
+                         registered below it
   MICROPIBOX_PROVIDER    provider to use when --provider is not given
   MICROPIBOX_PROVIDERS_DIR
                          colon-separated provider directories, first match wins
-                         (default: $REPO_ROOT/guest/providers)
+                         (default: $REPO_ROOT/guest/providers, then
+                         $REGISTERED_PROVIDERS_DIR)
   SECRET_SERVICE         override the keyring "service" attribute of the key
                          (default: the provider's own service)
   SECRET_LABEL           override the keyring item label used by --store-key
@@ -94,15 +104,9 @@ no_control_chars() {
   esac
 }
 
-# Load provider $1 into PROVIDER_* and the derived KEY_* variables.
-load_provider() {
-  local wanted=$1 dir='' rest
-
-  case $wanted in
-    '' | *[!a-z0-9-]* | -* | *-) die "invalid provider name '$wanted': use lowercase letters, digits and '-'" ;;
-  esac
-
-  rest=$PROVIDERS_DIR
+# Print the directory of provider $1, or fail if no search path has one.
+find_provider_dir() {
+  local wanted=$1 rest=$PROVIDERS_DIR dir
   while [ -n "$rest" ]; do
     dir=${rest%%:*}
     case $rest in
@@ -111,18 +115,33 @@ load_provider() {
     esac
     [ -n "$dir" ] || continue
     if [ -f "$dir/$wanted/provider.conf" ]; then
-      dir="$dir/$wanted"
-      break
+      printf '%s' "$dir/$wanted"
+      return 0
     fi
-    dir=''
   done
-  [ -n "$dir" ] || die "unknown provider '$wanted': no $wanted/provider.conf in $PROVIDERS_DIR; run '$PROG --list-providers'"
+  return 1
+}
+
+validate_provider_name() {
+  case $1 in
+    '' | *[!a-z0-9-]* | -* | *-) die "invalid provider name '$1': use lowercase letters, digits and '-'" ;;
+  esac
+}
+
+# Load provider $1 into PROVIDER_* and the derived KEY_* variables.
+load_provider() {
+  local wanted=$1 dir='' value var
+
+  validate_provider_name "$wanted"
+  dir=$(find_provider_dir "$wanted") \
+    || die "unknown provider '$wanted': no $wanted/provider.conf in $PROVIDERS_DIR; run '$PROG --list-providers'"
 
   # A provider definition is shell and is sourced, so only point
   # MICROPIBOX_PROVIDERS_DIR at directories you trust.
   unset PROVIDER_LABEL PROVIDER_AUTH_ID PROVIDER_BASE_URL PROVIDER_SECRET_NAME \
     PROVIDER_GATEWAY_HOST PROVIDER_KEY_SERVICE PROVIDER_KEY_ENV PROVIDER_KEY_LABEL \
-    PROVIDER_KEY_PREFIX PROVIDER_CHECK_URL
+    PROVIDER_KEY_PREFIX PROVIDER_CHECK_URL PROVIDER_AUTH_KIND PROVIDER_CHECK_MODE \
+    PROVIDER_SECRET_HEADERS PROVIDER_PRESET PROVIDER_REQUIRES PROVIDER_NOTE
   PROVIDER_NAME=$wanted
   PROVIDER_DIR=$dir
   # shellcheck source=/dev/null
@@ -134,63 +153,88 @@ load_provider() {
   PROVIDER_SECRET_NAME=${PROVIDER_SECRET_NAME:-}
   PROVIDER_GATEWAY_HOST=${PROVIDER_GATEWAY_HOST:-}
   PROVIDER_CHECK_URL=${PROVIDER_CHECK_URL:-}
+  PROVIDER_AUTH_KIND=${PROVIDER_AUTH_KIND:-key}
+  PROVIDER_CHECK_MODE=${PROVIDER_CHECK_MODE:-bearer}
+  PROVIDER_SECRET_HEADERS=${PROVIDER_SECRET_HEADERS:-authorization}
   PROVIDER_KEY_SERVICE=${PROVIDER_KEY_SERVICE:-$PROVIDER_NAME}
   PROVIDER_KEY_ENV=${PROVIDER_KEY_ENV:-$PROVIDER_SECRET_NAME}
   PROVIDER_KEY_LABEL=${PROVIDER_KEY_LABEL:-"$PROVIDER_LABEL API key"}
-  PROVIDER_KEY_PREFIX=${PROVIDER_KEY_PREFIX:-sk-}
+  PROVIDER_KEY_PREFIX=${PROVIDER_KEY_PREFIX:-}
 
-  local var value
-  for var in PROVIDER_LABEL PROVIDER_AUTH_ID PROVIDER_SECRET_NAME PROVIDER_GATEWAY_HOST; do
+  for var in PROVIDER_LABEL PROVIDER_AUTH_ID; do
     value=${!var}
     [ -n "$value" ] || provider_error "$var is not set"
   done
-  if [ -z "$PROVIDER_CHECK_URL" ]; then
-    [ -n "$PROVIDER_BASE_URL" ] || provider_error "neither PROVIDER_CHECK_URL nor PROVIDER_BASE_URL is set"
-    PROVIDER_CHECK_URL="${PROVIDER_BASE_URL%/}/models"
-  fi
 
+  case $PROVIDER_AUTH_KIND in
+    key | oauth | manual) ;;
+    *) provider_error "PROVIDER_AUTH_KIND '$PROVIDER_AUTH_KIND' must be 'key', 'oauth' or 'manual'" ;;
+  esac
+  case $PROVIDER_CHECK_MODE in
+    bearer | x-api-key | google | none) ;;
+    *) provider_error "PROVIDER_CHECK_MODE '$PROVIDER_CHECK_MODE' must be 'bearer', 'x-api-key', 'google' or 'none'" ;;
+  esac
   case $PROVIDER_AUTH_ID in
     *[!A-Za-z0-9._-]*) provider_error "PROVIDER_AUTH_ID '$PROVIDER_AUTH_ID' may only use letters, digits, '.', '_' and '-'" ;;
   esac
-  case $PROVIDER_SECRET_NAME in
-    [A-Z_]*) ;;
-    *) provider_error "PROVIDER_SECRET_NAME '$PROVIDER_SECRET_NAME' must start with a letter or '_'" ;;
-  esac
-  case $PROVIDER_SECRET_NAME in
-    *[!A-Z0-9_]*) provider_error "PROVIDER_SECRET_NAME '$PROVIDER_SECRET_NAME' may only use uppercase letters, digits and '_'" ;;
-  esac
-  case $PROVIDER_KEY_ENV in
-    [A-Z_]*) ;;
-    *) provider_error "PROVIDER_KEY_ENV '$PROVIDER_KEY_ENV' must start with a letter or '_'" ;;
-  esac
-  case $PROVIDER_KEY_ENV in
-    *[!A-Z0-9_]*) provider_error "PROVIDER_KEY_ENV '$PROVIDER_KEY_ENV' may only use uppercase letters, digits and '_'" ;;
-  esac
-  case $PROVIDER_GATEWAY_HOST in
-    *[!A-Za-z0-9.-]*) provider_error "PROVIDER_GATEWAY_HOST '$PROVIDER_GATEWAY_HOST' is not a hostname" ;;
-  esac
-  case $PROVIDER_KEY_SERVICE in
-    *[!A-Za-z0-9._+-]*) provider_error "PROVIDER_KEY_SERVICE '$PROVIDER_KEY_SERVICE' may only use letters, digits, '.', '_', '+' and '-'" ;;
-  esac
-  case $PROVIDER_CHECK_URL in
-    http://* | https://*) ;;
-    *) provider_error "PROVIDER_CHECK_URL '$PROVIDER_CHECK_URL' must be an http:// or https:// URL" ;;
-  esac
-  case $PROVIDER_KEY_PREFIX in
-    '' | *[[:space:]]*) provider_error "PROVIDER_KEY_PREFIX must be non-empty and contain no whitespace" ;;
-  esac
+
+  if [ "$PROVIDER_AUTH_KIND" = key ]; then
+    for var in PROVIDER_SECRET_NAME PROVIDER_GATEWAY_HOST; do
+      value=${!var}
+      [ -n "$value" ] || provider_error "$var is not set"
+    done
+    if [ -z "$PROVIDER_CHECK_URL" ]; then
+      [ -n "$PROVIDER_BASE_URL" ] || provider_error "neither PROVIDER_CHECK_URL nor PROVIDER_BASE_URL is set"
+      PROVIDER_CHECK_URL="${PROVIDER_BASE_URL%/}/models"
+    fi
+    case $PROVIDER_SECRET_NAME in
+      [A-Z_]*) ;;
+      *) provider_error "PROVIDER_SECRET_NAME '$PROVIDER_SECRET_NAME' must start with a letter or '_'" ;;
+    esac
+    case $PROVIDER_SECRET_NAME in
+      *[!A-Z0-9_]*) provider_error "PROVIDER_SECRET_NAME '$PROVIDER_SECRET_NAME' may only use uppercase letters, digits and '_'" ;;
+    esac
+    case $PROVIDER_KEY_ENV in
+      [A-Z_]*) ;;
+      *) provider_error "PROVIDER_KEY_ENV '$PROVIDER_KEY_ENV' must start with a letter or '_'" ;;
+    esac
+    case $PROVIDER_KEY_ENV in
+      *[!A-Z0-9_]*) provider_error "PROVIDER_KEY_ENV '$PROVIDER_KEY_ENV' may only use uppercase letters, digits and '_'" ;;
+    esac
+    case $PROVIDER_GATEWAY_HOST in
+      *[!A-Za-z0-9.-]*) provider_error "PROVIDER_GATEWAY_HOST '$PROVIDER_GATEWAY_HOST' is not a hostname" ;;
+    esac
+    case $PROVIDER_KEY_SERVICE in
+      *[!A-Za-z0-9._+-]*) provider_error "PROVIDER_KEY_SERVICE '$PROVIDER_KEY_SERVICE' may only use letters, digits, '.', '_', '+' and '-'" ;;
+    esac
+    case $PROVIDER_CHECK_URL in
+      http://* | https://*) ;;
+      *) provider_error "PROVIDER_CHECK_URL '$PROVIDER_CHECK_URL' must be an http:// or https:// URL" ;;
+    esac
+    case $PROVIDER_KEY_PREFIX in
+      *[[:space:]]*) provider_error "PROVIDER_KEY_PREFIX must contain no whitespace" ;;
+    esac
+    for value in $PROVIDER_SECRET_HEADERS; do
+      case $value in
+        [a-z0-9-]*) ;;
+        *) provider_error "PROVIDER_SECRET_HEADERS '$PROVIDER_SECRET_HEADERS' must list lowercase header names" ;;
+      esac
+      case $value in
+        *[!a-z0-9-]*) provider_error "PROVIDER_SECRET_HEADERS '$PROVIDER_SECRET_HEADERS' must list lowercase header names" ;;
+      esac
+    done
+  fi
   no_control_chars PROVIDER_LABEL "$PROVIDER_LABEL"
   no_control_chars PROVIDER_KEY_LABEL "$PROVIDER_KEY_LABEL"
   no_control_chars PROVIDER_BASE_URL "$PROVIDER_BASE_URL"
   no_control_chars PROVIDER_CHECK_URL "$PROVIDER_CHECK_URL"
-
-  [ -f "$PROVIDER_DIR/models.json" ] || provider_error "models.json is missing"
 
   # Keyring selection: one item per provider unless the environment overrides it.
   KEY_SERVICE=${SECRET_SERVICE:-$PROVIDER_KEY_SERVICE}
   KEY_LABEL=${SECRET_LABEL:-$PROVIDER_KEY_LABEL}
   KEY_ENV=$PROVIDER_KEY_ENV
   KEY_PREFIX=$PROVIDER_KEY_PREFIX
+  KEY_CHECK_MODE=$PROVIDER_CHECK_MODE
   KEY_CHECK_URL=${KEY_CHECK_URL:-$PROVIDER_CHECK_URL}
   if [ "$PROVIDER_NAME" = "$DEFAULT_PROVIDER" ]; then
     PROVIDER_FLAG=''
@@ -199,8 +243,69 @@ load_provider() {
   fi
 }
 
-list_providers() {
-  local rest=$PROVIDERS_DIR dir name conf seen=' ' found=0
+# Refuse a provider that micropibox cannot hand a single key to, explaining what
+# pi needs instead.
+refuse_non_key_provider() {
+  case $PROVIDER_AUTH_KIND in
+    key) return 0 ;;
+    oauth)
+      die "provider '$PROVIDER_NAME' authenticates with a browser login, not a key: launch '$PROG$PROVIDER_FLAG' and run '/login $PROVIDER_AUTH_ID' in pi (the credential then lives in the sandbox only)"
+      ;;
+    manual)
+      die "provider '$PROVIDER_NAME' needs more than one API key: ${PROVIDER_REQUIRES:-see $PROVIDER_DIR/provider.conf}${PROVIDER_NOTE:+ ($PROVIDER_NOTE)}; describe it with '$PROG --register-provider' and choose 'custom' if one base URL plus one key is enough"
+      ;;
+  esac
+}
+
+# Print one line of provider metadata: rank|kind|name|label|detail|default
+# Ranks order the listing (1 = key, 2 = login, 3 = extra host config).
+provider_meta_line() {
+  local name=$1 conf=$2
+  (
+    unset PROVIDER_LABEL PROVIDER_AUTH_ID PROVIDER_BASE_URL PROVIDER_SECRET_NAME \
+      PROVIDER_GATEWAY_HOST PROVIDER_KEY_SERVICE PROVIDER_AUTH_KIND PROVIDER_CHECK_MODE \
+      PROVIDER_REQUIRES PROVIDER_NOTE
+    # shellcheck source=/dev/null
+    . "$conf" >/dev/null 2>&1 || exit 0
+    kind=${PROVIDER_AUTH_KIND:-key}
+    label=${PROVIDER_LABEL:-$name}
+    default=''
+    [ "$name" = "$DEFAULT_PROVIDER" ] && default=' (default)'
+    case $kind in
+      key)
+        rank=1
+        detail="env ${PROVIDER_SECRET_NAME:-?}"
+        service=${PROVIDER_KEY_SERVICE:-$name}
+        [ "$service" = "$name" ] || detail="$detail, keyring service $service"
+        case ${PROVIDER_CHECK_MODE:-bearer} in
+          none) detail="$detail, no key check" ;;
+          bearer) ;;
+          *) detail="$detail, key check via $PROVIDER_CHECK_MODE" ;;
+        esac
+        ;;
+      oauth)
+        rank=2
+        kind=oauth
+        detail="browser login: run /login ${PROVIDER_AUTH_ID:-$name} in the sandbox"
+        ;;
+      manual)
+        rank=3
+        detail="needs ${PROVIDER_REQUIRES:-extra host configuration}"
+        ;;
+      *)
+        rank=9
+        kind=broken
+        detail="invalid provider definition"
+        ;;
+    esac
+    printf '%s|%s|%s|%s|%s|%s\n' "$rank" "$kind" "$name" "$label" "$detail" "$default"
+  )
+}
+
+# Every provider in search order, deduplicated, sorted for display.
+provider_table() {
+  local rest=$PROVIDERS_DIR dir conf name seen=' ' table
+  table=$(mktemp "${TMPDIR:-/tmp}/micropibox-providers.XXXXXX") || die "cannot create a temporary file"
   while [ -n "$rest" ]; do
     dir=${rest%%:*}
     case $rest in
@@ -217,43 +322,74 @@ list_providers() {
         *" $name "*) continue ;;
       esac
       seen="$seen$name "
-      found=1
-      (
-        PROVIDER_NAME=$name
-        # shellcheck source=/dev/null
-        . "$conf" >/dev/null 2>&1 || exit 0
-        default=''
-        [ "$name" = "$DEFAULT_PROVIDER" ] && default=' (default)'
-        printf '%s%s\n' "$name" "$default"
-        printf '  label:   %s\n' "${PROVIDER_LABEL:-?}"
-        printf '  baseUrl: %s\n' "${PROVIDER_BASE_URL:-?}"
-        printf '  key:     keyring service %s, environment %s\n' \
-          "${PROVIDER_KEY_SERVICE:-$name}" "${PROVIDER_KEY_ENV:-${PROVIDER_SECRET_NAME:-?}}"
-      )
+      provider_meta_line "$name" "$conf" >>"$table"
     done
   done
-  [ "$found" -eq 1 ] || die "no providers found in $PROVIDERS_DIR"
+  sort -t'|' -k1,1n -k3,3 "$table"
+  rm -f "$table"
 }
 
-store_key() {
-  require_secret_tool
-  [ -t 0 ] || die "--store-key needs an interactive terminal"
+list_providers() {
+  local table
+  table=$(provider_table)
+  [ -n "$table" ] || die "no providers found in $PROVIDERS_DIR"
+  printf 'Providers (search order: %s)\n' "$PROVIDERS_DIR"
+  printf '%s\n' "$table" | awk -F'|' '
+    {
+      rank[NR] = $1; kind[NR] = $2; name[NR] = $3; label[NR] = $4
+      detail[NR] = $5; dflt[NR] = $6
+      if (length($3) > wname) wname = length($3)
+      if (length($4) > wlabel) wlabel = length($4)
+    }
+    END {
+      for (i = 1; i <= NR; i++) {
+        lname = name[i] dflt[i]
+        printf "  %-6s %-*s %-*s %s\n", kind[i], wname, lname, wlabel, label[i], detail[i]
+      }
+    }'
+}
 
-  local key confirm
-  printf '%s (input hidden): ' "$KEY_LABEL" >&2
+# --- API keys --------------------------------------------------------------
+
+# Ask for the key twice (hidden when stdin is a terminal) and print it.
+read_new_key() {
+  local key confirm problem
+  printf '%s (input hidden%s): ' "$KEY_LABEL" "$([ -t 0 ] || printf ', reading from stdin')" >&2
   read -rs key || die "could not read the key"
   printf '\nconfirm by pasting it again: ' >&2
   read -rs confirm || die "could not read the confirmation"
-  printf '\n'
+  printf '\n' >&2
 
   [ -n "$key" ] || die "empty key; nothing stored"
   [ "$key" = "$confirm" ] || die "the two inputs differ; nothing stored"
   unset confirm
+  problem=$(key_problem "$key")
+  [ -z "$problem" ] || die "$problem; nothing stored"
+  printf '%s' "$key"
+}
+
+# Store the provider key: check it against the provider first, so a rejected key
+# is never written to the keyring, then read it back to prove it round-trips.
+store_key() {
+  refuse_non_key_provider
+  require_secret_tool
+
+  local key stored
+  key=$(read_new_key)
+  if [ "${skip_check:-0}" -eq 1 ]; then
+    log "skipping the provider key check (--skip-key-check)"
+  else
+    verify_key_or_warn "$key"
+  fi
 
   printf '%s' "$key" | secret-tool store --label="$KEY_LABEL" service "$KEY_SERVICE" \
     || die "secret-tool store failed (is a Secret Service daemon such as gnome-keyring running?)"
-  unset key
 
+  stored=$(lookup_key) || stored=''
+  if [ "$stored" != "$key" ]; then
+    die "the keyring did not return the key that was just stored; see 'secret-tool search service $KEY_SERVICE'"
+  fi
+  unset key stored
   log "stored the $PROVIDER_LABEL key in the keyring (service=$KEY_SERVICE)"
 }
 
@@ -299,13 +435,15 @@ key_problem() {
       return 0
       ;;
   esac
-  case $key in
-    "$KEY_PREFIX"*) ;;
-    *)
-      printf '%s' "the API key does not start with '$KEY_PREFIX', which $PROVIDER_LABEL requires"
-      return 0
-      ;;
-  esac
+  if [ -n "$KEY_PREFIX" ]; then
+    case $key in
+      "$KEY_PREFIX"*) ;;
+      *)
+        printf '%s' "the API key does not start with '$KEY_PREFIX', which $PROVIDER_LABEL requires"
+        return 0
+        ;;
+    esac
+  fi
   case $key in
     *[\"\\]*)
       printf '%s' 'the API key contains quote or backslash characters'
@@ -329,7 +467,7 @@ validate_key() {
 # good keyring entry (diagnostics go to stderr, so "$(acquire_key)" stays clean).
 acquire_key() {
   local key='' problem='' env_key=''
-  eval "env_key=\${$KEY_ENV-}"
+  env_key=$(printenv "$KEY_ENV" 2>/dev/null) || env_key=''
   if [ -n "$env_key" ]; then
     problem=$(key_problem "$env_key")
     if [ -z "$problem" ]; then
@@ -349,14 +487,23 @@ acquire_key() {
 }
 
 # Ask the provider whether it accepts a key: 0 = accepted, 1 = rejected, 2 =
-# could not check (no curl, offline, unexpected status). The key is fed to curl
-# on stdin, so it never shows up in argv or the shell history.
+# could not check (no key check for this provider, no curl, offline, unexpected
+# status). The key reaches curl through a private header file, so it never shows
+# up in argv or the shell history.
 verify_key() {
+  local mode=$KEY_CHECK_MODE header tmp code
+  [ "$mode" = none ] && return 2
   command -v curl >/dev/null 2>&1 || return 2
-  local code
-  code=$(printf 'url = "%s"\nheader = "Authorization: Bearer %s"\n' \
-      "$KEY_CHECK_URL" "$1" \
-    | curl -sS -m 20 -K - -o /dev/null -w '%{http_code}' 2>/dev/null) || return 2
+  case $mode in
+    bearer) header='Authorization: Bearer ' ;;
+    x-api-key) header='x-api-key: ' ;;
+    google) header='x-goog-api-key: ' ;;
+    *) return 2 ;;
+  esac
+  tmp=$(mktemp "${TMPDIR:-/tmp}/micropibox-check.XXXXXX") || return 2
+  (umask 077 && printf '%s%s\n' "$header" "$1" >"$tmp")
+  code=$(curl -sS -m 20 -H @"$tmp" -o /dev/null -w '%{http_code}' "$KEY_CHECK_URL" 2>/dev/null) || code=''
+  rm -f "$tmp"
   case $code in
     2??) return 0 ;;
     401 | 403) return 1 ;;
@@ -365,7 +512,8 @@ verify_key() {
 }
 
 # A rejected key means every model call inside the sandbox will fail with a 401,
-# so refuse to launch. An inconclusive check only warns: the user may be offline.
+# so refuse to launch. An inconclusive check only warns: the user may be offline,
+# and some providers do not expose a key-check route.
 verify_key_or_warn() {
   local rc=0
   verify_key "$1" || rc=$?
@@ -376,10 +524,264 @@ verify_key_or_warn() {
       die "$PROVIDER_LABEL rejected the key (401/403 at $KEY_CHECK_URL); store a working one with '$PROG$PROVIDER_FLAG --forget-key' then '$PROG$PROVIDER_FLAG --store-key', remove the existing sandbox, and launch again"
       ;;
     *)
-      log "warning: could not check the key against $KEY_CHECK_URL (offline?); continuing (--skip-key-check silences this)"
+      if [ "$KEY_CHECK_MODE" = none ]; then
+        log "note: $PROVIDER_LABEL has no documented key-check endpoint, so the key is stored unchecked"
+      else
+        log "warning: could not check the key against $KEY_CHECK_URL (offline?); continuing (--skip-key-check silences this)"
+      fi
       ;;
   esac
 }
+
+# --- custom providers ------------------------------------------------------
+
+# Prompt on stderr and print the answer on stdout; empty input keeps the default.
+ask() {
+  local prompt=$1 default=${2-} answer=''
+  if [ -n "$default" ]; then
+    printf '%s [%s]: ' "$prompt" "$default" >&2
+  else
+    printf '%s: ' "$prompt" >&2
+  fi
+  IFS= read -r answer || die "input ended before the form was complete"
+  [ -n "$answer" ] || answer=$default
+  printf '%s' "$answer"
+}
+
+custom_error() { die "$1"; }
+
+# Print the URL's host, or fail.
+url_host() {
+  local rest=${1#*://}
+  rest=${rest%%/*}
+  printf '%s' "${rest##*@}" | sed -e 's/:[0-9]*$//'
+}
+
+# Ask pi's models endpoint for the model ids it lists. Prints one id per line;
+# non-zero status means nothing usable came back.
+fetch_models() {
+  command -v curl >/dev/null 2>&1 || return 1
+  local mode=$1 url=$2 header tmp body
+  case $mode in
+    bearer) header='Authorization: Bearer ' ;;
+    x-api-key) header='x-api-key: ' ;;
+    google) header='x-goog-api-key: ' ;;
+    *) return 1 ;;
+  esac
+  command -v secret-tool >/dev/null 2>&1 || return 1
+  tmp=$(mktemp "${TMPDIR:-/tmp}/micropibox-list.XXXXXX") || return 1
+  (umask 077 && printf '%s%s\n' "$header" "$CUSTOM_KEY" >"$tmp")
+  body=$(curl -sS -m 20 -H @"$tmp" "$url" 2>/dev/null) || body=''
+  rm -f "$tmp"
+  [ -n "$body" ] || return 1
+  printf '%s' "$body" \
+    | sed -n -e 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    | grep -E '^[A-Za-z0-9._~:/@+-]+$' | sort -u
+}
+
+# Escape a value for a JSON string (ids and URLs are already character-checked).
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+register_custom() {
+  local name label base_url auth_id secret_name gateway_host prefix check_mode api ids id
+  local dir conf
+
+  log "registering a custom provider; it is written outside the checkout, to $REGISTERED_PROVIDERS_DIR/<name>"
+  name=$(ask 'provider name (lowercase letters, digits, -)')
+  validate_provider_name "$name"
+  if [ -e "$REGISTERED_PROVIDERS_DIR/$name" ] || find_provider_dir "$name" >/dev/null; then
+    die "provider '$name' already exists; pick another name or edit that definition by hand"
+  fi
+
+  label=$(ask 'human-readable label' "$name")
+  no_control_chars PROVIDER_LABEL "$label"
+  base_url=$(ask 'base URL (the endpoint pi should call, e.g. https://llm.example.com/v1)')
+  case $base_url in
+    http://* | https://*) ;;
+    *) die "the base URL must start with http:// or https://" ;;
+  esac
+  gateway_host=$(url_host "$base_url")
+  case $gateway_host in
+    '' | *[!A-Za-z0-9.-]*) die "cannot derive a hostname from '$base_url'" ;;
+  esac
+
+  auth_id=$(ask 'pi auth id (keys auth.json and models.json)' "$name")
+  case $auth_id in
+    *[!A-Za-z0-9._-]*) die "the auth id may only use letters, digits, '.', '_' and '-'" ;;
+  esac
+  secret_name=$(ask 'key environment variable (created by microsandbox)' \
+    "$(printf '%s' "$name" | tr 'a-z-' 'A-Z_')_API_KEY")
+  case $secret_name in
+    [A-Z_]*) ;;
+    *) die "the key variable must start with a letter or '_'" ;;
+  esac
+  case $secret_name in
+    *[!A-Z0-9_]*) die "the key variable may only use uppercase letters, digits and '_'" ;;
+  esac
+  prefix=$(ask 'required key prefix (empty for none)')
+  case $prefix in
+    *[[:space:]]*) die "the key prefix must contain no whitespace" ;;
+  esac
+  check_mode=$(ask 'key check mode (bearer, x-api-key, google, none)' bearer)
+  case $check_mode in
+    bearer | x-api-key | google | none) ;;
+    *) die "the key check mode must be bearer, x-api-key, google or none" ;;
+  esac
+  api=$(ask 'pi API style (openai-completions, anthropic-messages, google-generative-ai)' openai-completions)
+  case $api in
+    openai-completions | anthropic-messages | openai-responses | google-generative-ai) ;;
+    *) die "the API style must be one of openai-completions, anthropic-messages, openai-responses, google-generative-ai" ;;
+  esac
+
+  # Load the answers into the same variables the rest of the script uses, so the
+  # key prompts, checks and rendering all behave exactly like a preset.
+  PROVIDER_NAME=$name
+  PROVIDER_DIR=$REGISTERED_PROVIDERS_DIR/$name
+  PROVIDER_LABEL=$label
+  PROVIDER_AUTH_ID=$auth_id
+  PROVIDER_AUTH_KIND=key
+  PROVIDER_BASE_URL=$base_url
+  PROVIDER_CHECK_URL="${base_url%/}/models"
+  PROVIDER_CHECK_MODE=$check_mode
+  PROVIDER_SECRET_NAME=$secret_name
+  PROVIDER_GATEWAY_HOST=$gateway_host
+  PROVIDER_KEY_SERVICE=$name
+  PROVIDER_KEY_ENV=$secret_name
+  PROVIDER_KEY_LABEL="$label API key"
+  PROVIDER_KEY_PREFIX=$prefix
+  PROVIDER_SECRET_HEADERS=authorization
+  KEY_SERVICE=$PROVIDER_KEY_SERVICE
+  KEY_LABEL=${SECRET_LABEL:-$PROVIDER_KEY_LABEL}
+  KEY_ENV=$PROVIDER_KEY_ENV
+  KEY_PREFIX=$PROVIDER_KEY_PREFIX
+  KEY_CHECK_MODE=$PROVIDER_CHECK_MODE
+  KEY_CHECK_URL=${KEY_CHECK_URL:-$PROVIDER_CHECK_URL}
+  PROVIDER_FLAG=" --provider $name"
+
+  require_secret_tool
+  CUSTOM_KEY=$(read_new_key)
+  case $check_mode in
+    none) log "note: no key check for this provider; the key is stored unchecked" ;;
+    *) verify_key_or_warn "$CUSTOM_KEY" ;;
+  esac
+
+  ids=''
+  if [ "$check_mode" != none ]; then
+    ids=$(fetch_models "$check_mode" "$KEY_CHECK_URL") || ids=''
+  fi
+  if [ -n "$ids" ]; then
+    log "the provider lists $(printf '%s\n' "$ids" | wc -l | tr -d ' ') models at $KEY_CHECK_URL"
+  else
+    ids=$(ask 'model ids, comma-separated (pi must know at least one)' | tr ',' '\n' | tr -d ' \t')
+    [ -n "$ids" ] || die "no model ids given; nothing registered"
+    if printf '%s\n' "$ids" | grep -Evq '^[A-Za-z0-9._~:/@+-]+$'; then
+      die "model ids may only use letters, digits and ._~:/@+-"
+    fi
+  fi
+
+  # Everything is validated and the key is accepted: write the definition.
+  mkdir -p "$PROVIDER_DIR"
+  conf=$PROVIDER_DIR/provider.conf
+  {
+    printf '# Provider "%s" registered with %s --register-provider on %s.\n' \
+      "$name" "$PROG" "$(date -u +%Y-%m-%d)"
+    printf '# micropibox sources this file on the host and the guest renders from it;\n'
+    printf '# edit it by hand if the provider changes.\n'
+    printf 'PROVIDER_LABEL=%s\n' "$(shell_quote "$label")"
+    printf 'PROVIDER_AUTH_ID="%s"\n' "$auth_id"
+    printf 'PROVIDER_BASE_URL="%s"\n' "$base_url"
+    printf 'PROVIDER_CHECK_URL="%s"\n' "$PROVIDER_CHECK_URL"
+    [ "$check_mode" = bearer ] || printf 'PROVIDER_CHECK_MODE="%s"\n' "$check_mode"
+    printf 'PROVIDER_SECRET_NAME="%s"\n' "$secret_name"
+    printf 'PROVIDER_GATEWAY_HOST="%s"\n' "$gateway_host"
+    [ -z "$prefix" ] || printf 'PROVIDER_KEY_PREFIX=%s\n' "$(shell_quote "$prefix")"
+  } >"$conf"
+
+  {
+    printf '{\n'
+    printf '  "providers": {\n'
+    printf '    "%s": {\n' "$(json_escape "$auth_id")"
+    printf '      "baseUrl": "%s",\n' "$(json_escape "$base_url")"
+    printf '      "api": "%s",\n' "$api"
+    printf '      "models": [\n'
+    printf '%s\n' "$ids" | awk 'NF { id[++n] = $0 } END {
+      for (i = 1; i <= n; i++)
+        printf "        { \"id\": \"%s\" }%s\n", id[i], (i < n ? "," : "")
+    }'
+    printf '      ]\n'
+    printf '    }\n'
+    printf '  }\n'
+    printf '}\n'
+  } >"$PROVIDER_DIR/models.json"
+
+  printf '%s' "$CUSTOM_KEY" | secret-tool store --label="$KEY_LABEL" service "$KEY_SERVICE" \
+    || die "secret-tool store failed (is a Secret Service daemon such as gnome-keyring running?)"
+  unset CUSTOM_KEY
+
+  log "registered provider '$name' in $PROVIDER_DIR"
+  log "models: $(printf '%s' "$ids" | tr '\n' ' ')"
+  log "launch it with: $PROG --provider $name"
+}
+
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed -e "s/'/'\\\\''/g")"
+}
+
+# --- interactive registration ---------------------------------------------
+
+choose_provider() {
+  local table names answer selected index=0
+  local rank kind pname plabel detail dflt
+  table=$(provider_table)
+  [ -n "$table" ] || die "no providers found in $PROVIDERS_DIR"
+  names=$(mktemp "${TMPDIR:-/tmp}/micropibox-choose.XXXXXX") || die "cannot create a temporary file"
+
+  printf 'Provider to register:\n' >&2
+  printf '   0) custom (own base URL, auth id and models)\n' >&2
+  while IFS='|' read -r rank kind pname plabel detail dflt; do
+    [ -n "$pname" ] || continue
+    index=$((index + 1))
+    printf '  %2d) %-30s %s%s\n' "$index" "$pname" "$detail" "$dflt" >&2
+    printf '%s|%s\n' "$index" "$pname" >>"$names"
+  done <<<"$table"
+
+  answer=$(ask 'number or name')
+  case $answer in
+    0 | custom) selected=custom ;;
+    '' | *[!0-9]*) selected=$answer ;;
+    *) selected=$(sed -n "s/^$answer|//p" "$names") ;;
+  esac
+  rm -f "$names"
+  [ -n "$selected" ] || die "no provider selected"
+  printf '%s' "$selected"
+}
+
+register_provider() {
+  local name=${1:-}
+  if [ -z "$name" ]; then
+    name=$(choose_provider)
+  fi
+  [ -n "$name" ] || return 0
+
+  if [ "$name" = custom ]; then
+    register_custom
+    return 0
+  fi
+
+  load_provider "$name"
+  case $PROVIDER_AUTH_KIND in
+    key) store_key ;;
+    oauth)
+      log "provider '$PROVIDER_NAME' logs in inside the sandbox; there is no host key to register"
+      log "launch '$PROG$PROVIDER_FLAG', then run '/login $PROVIDER_AUTH_ID' in pi"
+      ;;
+    manual) refuse_non_key_provider ;;
+  esac
+}
+
+# --- rendering -------------------------------------------------------------
 
 new_uuid() {
   if command -v uuidgen >/dev/null 2>&1; then
@@ -405,9 +807,11 @@ path_hash() {
 # Escape a string for a sed replacement that uses '|' as the delimiter.
 esc() { printf '%s' "$1" | sed -e 's/[\\|&]/\\&/g'; }
 
-# Render @@TOKEN@@ placeholders in $1 into $2.
+# Render @@TOKEN@@ placeholders in $1 into $2, then splice the generated secrets
+# block ($3) in at the @@SECRETS_BLOCK@@ marker: the block differs per provider
+# kind, so it is generated rather than templated.
 render() {
-  local src=$1 dst=$2
+  local src=$1 dst=$2 block=$3
   sed -e "s|@@NAME@@|$(esc "$name")|g" \
     -e "s|@@WORKDIR@@|$(esc "$workdir")|g" \
     -e "s|@@GUEST_WORKDIR@@|$(esc "$GUEST_WORKDIR")|g" \
@@ -418,7 +822,45 @@ render() {
     -e "s|@@PROVIDER_AUTH_ID@@|$(esc "$PROVIDER_AUTH_ID")|g" \
     -e "s|@@SECRET_NAME@@|$(esc "$PROVIDER_SECRET_NAME")|g" \
     -e "s|@@GATEWAY_HOST@@|$(esc "$PROVIDER_GATEWAY_HOST")|g" \
-    "$src" >"$dst"
+    "$src" \
+    | awk -v block="$block" '
+        $0 == "@@SECRETS_BLOCK@@" {
+          while ((getline line < block) > 0) print line
+          close(block)
+          next
+        }
+        { print }
+      ' >"$dst"
+}
+
+# Write the provider's secrets block into $1 (YAML, no secret material in it).
+render_secrets() {
+  local out=$1 header
+  : >"$out"
+  if [ "$PROVIDER_AUTH_KIND" != key ]; then
+    {
+      printf '# provider %s (%s) does not use a host key: %s.\n' \
+        "$PROVIDER_NAME" "$PROVIDER_LABEL" \
+        "$([ "$PROVIDER_AUTH_KIND" = oauth ] && printf 'log in with /login %s inside the sandbox' "$PROVIDER_AUTH_ID" || printf 'it needs host configuration micropibox cannot supply')"
+      printf '# There is no secrets block, and micropibox injects no key.\n'
+    } >"$out"
+    return 0
+  fi
+  {
+    printf '# The provider key stays on the host. microsandbox injects the placeholder\n'
+    printf '# $MSB_%s into the guest and substitutes the real value only in\n' "$PROVIDER_SECRET_NAME"
+    printf '# these headers sent to %s.\n' "$PROVIDER_GATEWAY_HOST"
+    printf 'secrets:\n'
+    printf '  %s:\n' "$PROVIDER_SECRET_NAME"
+    printf '    allow:\n'
+    printf '      - "%s"\n' "$PROVIDER_GATEWAY_HOST"
+    printf '    substitution:\n'
+    printf '      headers: true\n'
+    printf '      header_fields:\n'
+    for header in $PROVIDER_SECRET_HEADERS; do
+      printf '        - "%s"\n' "$header"
+    done
+  } >"$out"
 }
 
 # Write the provider-specific guest config into $1 (the state dir): pi's model
@@ -426,23 +868,34 @@ render() {
 # boot-time credential check needs.
 render_provider_config() {
   local dir=$1
-  cp "$PROVIDER_DIR/models.json" "$dir/config/models.json"
+  if [ -f "$PROVIDER_DIR/models.json" ]; then
+    cp "$PROVIDER_DIR/models.json" "$dir/config/models.json"
+  else
+    # No pinned list: pi's own catalog for this provider is the better source.
+    printf '{}\n' >"$dir/config/models.json"
+  fi
 
-  {
-    printf '{\n'
-    printf '  "%s": {\n' "$PROVIDER_AUTH_ID"
-    printf '    "type": "api_key",\n'
-    # $$ escapes pi's own $NAME interpolation, so pi sends the placeholder and
-    # microsandbox substitutes the real key into the Authorization header.
-    printf '    "key": "$$MSB_%s"\n' "$PROVIDER_SECRET_NAME"
-    printf '  }\n'
-    printf '}\n'
-  } >"$dir/config/auth.json"
+  if [ "$PROVIDER_AUTH_KIND" != key ]; then
+    printf '{}\n' >"$dir/config/auth.json"
+  else
+    {
+      printf '{\n'
+      printf '  "%s": {\n' "$PROVIDER_AUTH_ID"
+      printf '    "type": "api_key",\n'
+      # $$ escapes pi's own $NAME interpolation, so pi sends the placeholder and
+      # microsandbox substitutes the real key into the provider's header.
+      printf '    "key": "$$MSB_%s"\n' "$PROVIDER_SECRET_NAME"
+      printf '  }\n'
+      printf '}\n'
+    } >"$dir/config/auth.json"
+  fi
 
   {
     printf '# Rendered by micropibox for provider %s; do not edit.\n' "$PROVIDER_NAME"
     printf 'PROVIDER_NAME=%q\n' "$PROVIDER_NAME"
     printf 'PROVIDER_LABEL=%q\n' "$PROVIDER_LABEL"
+    printf 'PROVIDER_AUTH_KIND=%q\n' "$PROVIDER_AUTH_KIND"
+    printf 'PROVIDER_CHECK_MODE=%q\n' "$PROVIDER_CHECK_MODE"
     printf 'PROVIDER_SECRET_NAME=%q\n' "$PROVIDER_SECRET_NAME"
     printf 'PROVIDER_CHECK_URL=%q\n' "$KEY_CHECK_URL"
   } >"$dir/config/provider.env"
@@ -450,7 +903,7 @@ render_provider_config() {
 
 main() {
   local name='' workdir='' provider='' dry_run=0 explicit_name=0 check_key=0 skip_check=0
-  local store=0 forget=0 list=0
+  local store=0 forget=0 list=0 register=0
   local passthrough=()
 
   while [ $# -gt 0 ]; do
@@ -465,6 +918,10 @@ main() {
         ;;
       --list-providers)
         list=1
+        shift
+        ;;
+      -r | --register-provider)
+        register=1
         shift
         ;;
       -h | --help)
@@ -533,9 +990,15 @@ main() {
     exit 0
   fi
 
+  if [ "$register" -eq 1 ]; then
+    register_provider "$provider"
+    exit 0
+  fi
+
   load_provider "${provider:-${MICROPIBOX_PROVIDER:-$DEFAULT_PROVIDER}}"
 
   if [ "$forget" -eq 1 ]; then
+    refuse_non_key_provider
     forget_key
   fi
   if [ "$store" -eq 1 ]; then
@@ -546,16 +1009,26 @@ main() {
   fi
 
   if [ "$check_key" -eq 1 ]; then
+    refuse_non_key_provider
     local checked rc=0
     checked=$(acquire_key)
     verify_key "$checked" || rc=$?
     case $rc in
       0) log "$PROVIDER_LABEL accepts the key ($KEY_CHECK_URL)" ;;
       1) die "$PROVIDER_LABEL rejected the key (401/403 at $KEY_CHECK_URL); store a working one with '$PROG$PROVIDER_FLAG --forget-key' then '$PROG$PROVIDER_FLAG --store-key'" ;;
-      *) die "could not check the key against $KEY_CHECK_URL (curl missing or the network failed)" ;;
+      *)
+        if [ "$KEY_CHECK_MODE" = none ]; then
+          die "$PROVIDER_LABEL has no documented key-check endpoint; launch and try it, or add PROVIDER_CHECK_URL to $PROVIDER_DIR/provider.conf"
+        fi
+        die "could not check the key against $KEY_CHECK_URL (curl missing or the network failed)"
+        ;;
     esac
     exit 0
   fi
+
+  # A provider that needs more host values than one key cannot be rendered into
+  # a working sandbox, so say so instead of launching a broken one.
+  [ "$PROVIDER_AUTH_KIND" = manual ] && refuse_non_key_provider
 
   [ -n "$workdir" ] || workdir=$PWD
   [ -d "$workdir" ] || die "workdir not found: $workdir"
@@ -597,8 +1070,10 @@ main() {
   created_at=$(cat "$state_dir/.created-at")
   [ -s "$state_dir/.provider" ] && rendered_provider=$(cat "$state_dir/.provider")
 
-  render "$REPO_ROOT/Sandboxfile.in" "$state_dir/Sandboxfile"
-  render "$REPO_ROOT/guest/config/projects.json.in" "$state_dir/config/projects.json"
+  render_secrets "$state_dir/config/secrets.yaml"
+  render "$REPO_ROOT/Sandboxfile.in" "$state_dir/Sandboxfile" "$state_dir/config/secrets.yaml"
+  rm -f "$state_dir/config/secrets.yaml"
+  render "$REPO_ROOT/guest/config/projects.json.in" "$state_dir/config/projects.json" /dev/null
   render_provider_config "$state_dir"
 
   cp "$REPO_ROOT/guest/config/pi-web.json" \
@@ -623,7 +1098,7 @@ main() {
   if [ "$dry_run" -eq 1 ]; then
     printf 'sandbox:  %s\n' "$name"
     printf 'workdir:  %s -> %s\n' "$workdir" "$GUEST_WORKDIR"
-    printf 'provider: %s (%s)\n' "$PROVIDER_NAME" "$PROVIDER_LABEL"
+    printf 'provider: %s (%s, %s)\n' "$PROVIDER_NAME" "$PROVIDER_LABEL" "$PROVIDER_AUTH_KIND"
     printf 'state:    %s\n' "$state_dir"
     local cmd=(msb run --file "$state_dir/Sandboxfile" --name "$name")
     printf 'command:'
@@ -637,19 +1112,23 @@ main() {
 
   require_cmd msb "msb not found in PATH; install microsandbox first (see README.md)"
 
-  local key
-  key=$(acquire_key)
-  if [ "$skip_check" -eq 1 ]; then
-    log "skipping the provider key check (--skip-key-check)"
-  else
-    verify_key_or_warn "$key"
-  fi
+  if [ "$PROVIDER_AUTH_KIND" = key ]; then
+    local key
+    key=$(acquire_key)
+    if [ "$skip_check" -eq 1 ]; then
+      log "skipping the provider key check (--skip-key-check)"
+    else
+      verify_key_or_warn "$key"
+    fi
 
-  # Exported in this process only, so it reaches msb (and the sandbox secrets
-  # machinery) without appearing in any command line or shell history.
-  printf -v "$KEY_ENV" '%s' "$key"
-  export "${KEY_ENV:?}"
-  unset key
+    # Exported in this process only, so it reaches msb (and the sandbox secrets
+    # machinery) without appearing in any command line or shell history.
+    printf -v "$KEY_ENV" '%s' "$key"
+    export "${KEY_ENV:?}"
+    unset key
+  else
+    log "provider '$PROVIDER_NAME' holds no host key; after the sandbox is up, run '/login $PROVIDER_AUTH_ID' in pi"
+  fi
 
   cd -- "$state_dir"
   log "starting sandbox '$name' for $workdir (provider $PROVIDER_LABEL)"
