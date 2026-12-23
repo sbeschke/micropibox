@@ -1,7 +1,9 @@
 #!/bin/sh
 # Runs from ~/.bashrc on the first shell of every boot: provision the guest
 # once per sandbox rootfs, start PI WEB and beads-ui, print a short summary.
-# Detailed output goes to ~/.pi-web/logs.
+# Provisioning and startup output is shown on the boot console as it happens and
+# appended to ~/.pi-web/logs, so a slow first boot never looks stuck. Set
+# MICROPIBOX_QUIET=1 to keep that output in the log only.
 set -eu
 
 HOME="${HOME:-/root}"
@@ -14,6 +16,36 @@ BEADS_PORT=3000
 mkdir -p "$LOG_DIR"
 
 log() { printf '[micropibox] %s\n' "$*" >&2; }
+
+QUIET=${MICROPIBOX_QUIET:-}
+
+# True when boot output should stay in the log instead of the console.
+quiet_mode() {
+  case $QUIET in
+    '' | 0) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Run a command so its output appears on the boot console and is appended to
+# $1, and return the command's own exit status. A plain 'cmd | tee -a log' would
+# report tee's status instead, turning a failed provisioning step into a
+# success; under 'set -eu' the pipeline cannot simply be left to fail either.
+# MICROPIBOX_QUIET=1 keeps the output in the log only (the pre-streaming
+# behaviour).
+run_visible() {
+  log_file=$1
+  shift
+  if quiet_mode; then
+    if "$@" >>"$log_file" 2>&1; then return 0; else return 1; fi
+  fi
+  status_file="$LOG_DIR/.run-visible.status"
+  rm -f "$status_file"
+  { "$@"; printf '%s\n' "$?" >"$status_file"; } 2>&1 | tee -a "$log_file"
+  status=$(cat "$status_file" 2>/dev/null) || status=1
+  rm -f "$status_file"
+  return "$status"
+}
 
 # Prove that the gateway accepts the credential this sandbox holds. Inside the
 # guest INFERENCE_COOP_API_KEY is only the microsandbox placeholder; microsandbox
@@ -56,8 +88,12 @@ if [ ! -x "$DATA_DIR/bootstrap.sh" ]; then
 fi
 
 if [ ! -e "$DATA_DIR/.bootstrapped" ]; then
-  log "first boot: provisioning tools (a few minutes; log: $LOG_DIR/bootstrap.log)"
-  if "$DATA_DIR/bootstrap.sh" >>"$LOG_DIR/bootstrap.log" 2>&1; then
+  if quiet_mode; then
+    log "first boot: provisioning tools (a few minutes; log: $LOG_DIR/bootstrap.log)"
+  else
+    log "first boot: provisioning tools (a few minutes; output follows, log: $LOG_DIR/bootstrap.log)"
+  fi
+  if run_visible "$LOG_DIR/bootstrap.log" "$DATA_DIR/bootstrap.sh"; then
     : >"$DATA_DIR/.bootstrapped"
   else
     log "provisioning failed; see $LOG_DIR/bootstrap.log"
@@ -66,7 +102,7 @@ if [ ! -e "$DATA_DIR/.bootstrapped" ]; then
   fi
 fi
 
-if "$DATA_DIR/start-manual.sh" >>"$LOG_DIR/autostart.log" 2>&1; then
+if run_visible "$LOG_DIR/autostart.log" "$DATA_DIR/start-manual.sh"; then
   check_credential
   log "sandbox \"$(hostname)\" is ready"
   log "  PI WEB    http://127.0.0.1:$PI_WEB_PORT"

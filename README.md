@@ -99,12 +99,19 @@ Anything after `--` is passed through to `msb run`, e.g.
 `msb run --file … --name …`. The guest's `~/.bashrc` calls
 `/root/.pi-web/boot.sh`, which provisions on first boot, starts PI WEB and
 beads-ui, waits for both ports, prints the summary, and returns to bash.
+Provisioning and startup output is streamed to that console while it runs (a
+first boot takes minutes) and is appended to the logs at the same time, so the
+terminal is never silent and the log is still the complete record. Everything
+after the summary is written to the log only. `boot.sh` honours
+`MICROPIBOX_QUIET=1` (keep boot output in the log, echo nothing) for callers that
+run it themselves, e.g. `MICROPIBOX_QUIET=1 /root/.pi-web/boot.sh`.
 
 - Sandbox state: `~/.local/state/micropibox/<name>/` (`MICROPIBOX_HOME`
   overrides the root).
 - Guest logs: `/root/.pi-web/logs/` (`bootstrap.log`, `autostart.log`, `web.log`,
   `sessiond.log`, `beads-ui.log`, and `credential-check.json` with the last
-  gateway response to the boot-time key check).
+  gateway response to the boot-time key check). `bootstrap.log` and
+  `autostart.log` duplicate what the boot console showed.
 - `log` and `state` directories are host/guest-local; nothing is written into
   the project tree except by the tools you run in the sandbox.
 
