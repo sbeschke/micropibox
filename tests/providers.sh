@@ -21,6 +21,8 @@ ok() {
   printf 'ok   %s\n' "$1"
 }
 
+skip() { printf 'skip %s\n' "$1"; }
+
 nope() {
   failed=$((failed + 1))
   printf 'FAIL %s\n' "$1"
@@ -351,6 +353,80 @@ expect_fail 'registering a manual provider explains what it needs' \
   'needs more than one API key' reg_provider azure
 expect_fail 'registration rejects an unusable key' \
   'nothing stored' sh -c "printf 'bad key with spaces\nbad key with spaces\n' | PATH='$FAKEBIN:$PATH' '$PROG' --register-provider -p anthropic"
+
+# --- first launch on a fresh machine --------------------------------------
+# A launch with piped (non-terminal) stdin keeps failing with the old
+# instructions instead of waiting for input.
+cat >"$FAKEBIN/msb" <<'EOF'
+#!/bin/sh
+printf 'args=%s\nkey=%s\n' "$*" "${GROQ_API_KEY:-}" >"$MSB_LOG"
+EOF
+chmod +x "$FAKEBIN/msb"
+export MSB_LOG=$TMP/msb.args
+export PATH=$FAKEBIN:$PATH
+
+rm -f "$HOME/.fake-keyring/cerebras" "$MSB_LOG"
+out=$("$PROG" -p cerebras -w "$PROJECT" </dev/null 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -Fq 'no Cerebras key found in the keyring'; then
+  ok 'a non-interactive launch without a key still explains how to store one'
+else
+  nope 'a non-interactive launch without a key still explains how to store one' "exit $rc: $out"
+fi
+
+# A terminal launch on a machine with nothing configured runs the chooser and
+# then continues into the launch it was asked for.
+if command -v script >/dev/null 2>&1; then
+  rm -f "$HOME/.fake-keyring/groq" "$MSB_LOG" "$MICROPIBOX_HOME/provider"
+  printf 'groq\ngsk-pty-key\ngsk-pty-key\n' \
+    | script -qec "$PROG -w $PROJECT" /dev/null >"$TMP/pty1.log" 2>&1
+  expect_eq 'a first terminal launch asks for a provider and stores its key' \
+    'gsk-pty-key' "$(cat "$HOME/.fake-keyring/groq" 2>/dev/null)"
+  expect_eq 'a first terminal launch remembers the chosen provider' \
+    'groq' "$(cat "$MICROPIBOX_HOME/provider" 2>/dev/null)"
+  expect_contains 'a first terminal launch then starts the sandbox' \
+    'args=run --file' "$MSB_LOG"
+  expect_contains 'the launch gets the key it just stored' \
+    'key=gsk-pty-key' "$MSB_LOG"
+
+  list=$("$PROG" --list-providers 2>&1)
+  case $list in
+    *'groq (default)'*) ok 'the remembered provider is the listed default' ;;
+    *) nope 'the remembered provider is the listed default' "$list" ;;
+  esac
+
+  # A second launch must not ask again.
+  rm -f "$MSB_LOG"
+  printf '' | script -qec "$PROG -w $PROJECT" /dev/null >"$TMP/pty2.log" 2>&1
+  if grep -Fq 'number or name' "$TMP/pty2.log"; then
+    nope 'a configured machine launches without asking again' "$(cat "$TMP/pty2.log")"
+  else
+    ok 'a configured machine launches without asking again'
+  fi
+
+  # --dry-run never asks: it is the offline inspect path.
+  rm -f "$HOME/.fake-keyring/cerebras"
+  printf '' | script -qec "$PROG -p cerebras --dry-run -w $PROJECT" /dev/null >"$TMP/pty4.log" 2>&1
+  if grep -Eq 'input hidden|number or name' "$TMP/pty4.log"; then
+    nope '--dry-run does not ask for a key' "$(cat "$TMP/pty4.log")"
+  else
+    ok '--dry-run does not ask for a key'
+  fi
+
+  # Naming a provider asks for that provider's key only (no chooser).
+  rm -f "$HOME/.fake-keyring/cerebras" "$HOME/.fake-keyring/groq" "$MSB_LOG"
+  printf 'csk-pty-key\ncsk-pty-key\n' \
+    | script -qec "$PROG -p cerebras -w $PROJECT" /dev/null >"$TMP/pty3.log" 2>&1
+  expect_eq 'a named provider asks only for its own key' \
+    'csk-pty-key' "$(cat "$HOME/.fake-keyring/cerebras" 2>/dev/null)"
+  if grep -Fq 'number or name' "$TMP/pty3.log"; then
+    nope 'a named provider skips the chooser'
+  else
+    ok 'a named provider skips the chooser'
+  fi
+else
+  skip 'first-launch chooser (needs script(1) for a pty)'
+fi
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

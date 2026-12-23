@@ -49,6 +49,14 @@ cd ~/src/my-project
 micropibox
 ```
 
+There is nothing to configure first: on a machine where no provider has been set
+up yet, the first `micropibox` run opens the provider chooser (the
+`--register-provider` flow below), stores the key it asks for, and then carries
+on with the launch. The provider it registered is remembered, so later launches
+go straight to the sandbox; only a missing key for it is asked for again. This
+only happens in a terminal — a piped or scripted launch still fails with the
+exact command to run.
+
 First boot takes a few minutes: the guest installs its tools (`git`, `vim`,
 `uv`, `bd`, `pi`, `bdui`, the pi-web extension) once per sandbox, then starts
 the services and prints a short summary:
@@ -88,7 +96,7 @@ Other options:
 ```sh
 micropibox --dry-run          # render the definition, print the msb command, start nothing
 micropibox --provider NAME    # use another model provider (see Providers below)
-micropibox --register-provider # pick a provider and store its key (also: custom)
+micropibox --register-provider # pick a provider, store its key, make it the default
 micropibox --list-providers   # what can be selected, and where each key lives
 micropibox --check-key        # ask the provider whether the key (keyring or env) works
 micropibox --forget-key       # delete the stored API key (do this before rotating)
@@ -164,8 +172,10 @@ sets the default provider when `--provider` is not given.
 ### Registering a provider
 
 `micropibox --register-provider` is the interactive path: it lists every
-provider (0 is `custom`), stores the chosen provider's key and, for `custom`,
-writes the definition outside the checkout.
+provider (0 is `custom`), stores the chosen provider's key, makes it the provider
+a plain launch uses, and, for `custom`, writes the definition outside the
+checkout. A terminal launch runs the same flow by itself on a machine where no
+provider has been configured yet (see Use above).
 
 ```
 $ micropibox --register-provider
@@ -256,6 +266,11 @@ default `key`), `PROVIDER_CHECK_URL`, `PROVIDER_CHECK_MODE` (`bearer`,
 no prefix check). `models.json` is a normal pi model file
 (`{"providers": { ... }}`) and is optional.
 
+Registering a provider also makes it the one a plain `micropibox` uses; the
+choice is remembered in `~/.local/state/micropibox/provider` (`--list-providers`
+marks it `(default)`). `--provider` or `MICROPIBOX_PROVIDER` still override it for
+a single run.
+
 microsandbox applies a definition when it creates a sandbox, so switching
 provider means removing the existing sandbox and launching again (see below).
 
@@ -277,7 +292,9 @@ run it themselves, e.g. `MICROPIBOX_QUIET=1 /root/.pi-web/boot.sh`.
 
 - Sandbox state: `~/.local/state/micropibox/<name>/` (`MICROPIBOX_HOME`
   overrides the root). Providers registered with `--register-provider` live in
-  `~/.local/state/micropibox/providers/<name>/`.
+  `~/.local/state/micropibox/providers/<name>/`; `~/.local/state/micropibox/provider`
+  holds the provider a plain launch uses (delete it to fall back to
+  `inference-coop`).
 - Guest logs: `/root/.pi-web/logs/` (`bootstrap.log`, `autostart.log`, `web.log`,
   `sessiond.log`, `beads-ui.log`, and `credential-check.json` with the last
   provider response to the boot-time key check). `bootstrap.log` and

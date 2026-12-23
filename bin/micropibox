@@ -21,6 +21,10 @@ DEFAULT_PROVIDER=inference-coop
 STATE_ROOT=${MICROPIBOX_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/micropibox}
 # Providers registered with --register-provider live outside the checkout.
 REGISTERED_PROVIDERS_DIR=$STATE_ROOT/providers
+# Remembers which provider was registered last: what a plain launch uses.
+DEFAULT_PROVIDER_FILE=$STATE_ROOT/provider
+# Set in main() once the arguments are known; the provider a plain launch uses.
+ACTIVE_DEFAULT=$DEFAULT_PROVIDER
 # Colon-separated list, searched in order; the first match wins. Extra
 # directories let a provider live outside the checkout; registered providers are
 # always searched last, so a registered name can never shadow a bundled preset.
@@ -46,7 +50,8 @@ directory: name = sanitized directory name, workdir = the directory itself.
 Options:
   -n, --name NAME      sandbox name (default: derived from the workdir)
   -w, --workdir DIR    host directory to mount at $GUEST_WORKDIR (default: \$PWD)
-  -p, --provider NAME  model provider to configure (default: $DEFAULT_PROVIDER)
+  -p, --provider NAME  model provider to configure (default: the provider
+                       registered on this machine, else $DEFAULT_PROVIDER)
   -r, --register-provider
                        choose a provider (or "custom"), store its key in the
                        keyring, and add a definition for "custom" providers
@@ -60,6 +65,11 @@ Options:
 
 Anything after "--" is passed through to \`msb run\` unchanged.
 
+A terminal launch with no key configured asks for one instead of failing: the
+provider chooser the first time on a machine, only the missing key afterwards.
+--register-provider does the same thing explicitly, and remembers the provider it
+registered as what a plain launch uses.
+
 Every keyring item is per provider; the two pairs pi authenticates with one
 credential (see --list-providers) share an item, nothing else does.
 
@@ -67,7 +77,8 @@ Environment:
   MICROPIBOX_HOME        per-sandbox state root (default: \$XDG_STATE_HOME/micropibox,
                          normally ~/.local/state/micropibox); custom providers are
                          registered below it
-  MICROPIBOX_PROVIDER    provider to use when --provider is not given
+  MICROPIBOX_PROVIDER    provider to use when --provider is not given (wins over
+                         the remembered one)
   MICROPIBOX_PROVIDERS_DIR
                          colon-separated provider directories, first match wins
                          (default: $REPO_ROOT/guest/providers, then
@@ -236,11 +247,29 @@ load_provider() {
   KEY_PREFIX=$PROVIDER_KEY_PREFIX
   KEY_CHECK_MODE=$PROVIDER_CHECK_MODE
   KEY_CHECK_URL=${KEY_CHECK_URL:-$PROVIDER_CHECK_URL}
-  if [ "$PROVIDER_NAME" = "$DEFAULT_PROVIDER" ]; then
+  if [ "$PROVIDER_NAME" = "${ACTIVE_DEFAULT:-$DEFAULT_PROVIDER}" ]; then
     PROVIDER_FLAG=''
   else
     PROVIDER_FLAG=" --provider $PROVIDER_NAME"
   fi
+}
+
+# The provider registered on this machine (empty when none was registered).
+registered_provider() {
+  local name=''
+  [ -r "$DEFAULT_PROVIDER_FILE" ] || return 0
+  name=$(head -n 1 "$DEFAULT_PROVIDER_FILE" 2>/dev/null) || name=''
+  case $name in
+    '' | *[!a-z0-9-]*) printf '' ;;
+    *) printf '%s' "$name" ;;
+  esac
+}
+
+# Make $PROVIDER_NAME the provider that a plain launch uses.
+record_default_provider() {
+  mkdir -p "$STATE_ROOT" || die "cannot create $STATE_ROOT"
+  printf '%s\n' "$PROVIDER_NAME" >"$DEFAULT_PROVIDER_FILE" \
+    || die "cannot write $DEFAULT_PROVIDER_FILE"
 }
 
 # Refuse a provider that micropibox cannot hand a single key to, explaining what
@@ -270,7 +299,7 @@ provider_meta_line() {
     kind=${PROVIDER_AUTH_KIND:-key}
     label=${PROVIDER_LABEL:-$name}
     default=''
-    [ "$name" = "$DEFAULT_PROVIDER" ] && default=' (default)'
+    [ "$name" = "${ACTIVE_DEFAULT:-$DEFAULT_PROVIDER}" ] && default=' (default)'
     case $kind in
       key)
         rank=1
@@ -729,6 +758,43 @@ shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed -e "s/'/'\\\\''/g")"
 }
 
+# True when a usable key is already available: the provider's environment
+# variable holds one, or the keyring has one for this provider.
+key_available() {
+  local key=''
+  key=$(printenv "$KEY_ENV" 2>/dev/null) || key=''
+  if [ -n "$key" ] && [ -z "$(key_problem "$key")" ]; then
+    return 0
+  fi
+  command -v secret-tool >/dev/null 2>&1 || return 1
+  key=$(lookup_key) || return 1
+  [ -z "$(key_problem "$key")" ]
+}
+
+# A first launch on a fresh machine must not end in "no key found in the
+# keyring": when nothing is configured yet, ask here instead. An explicit
+# --provider only asks for that provider's key; otherwise the chooser lets the
+# user pick any provider (or custom). Registration is then followed by the
+# launch that was asked for. Interactive first launches only: --dry-run,
+# --check-key, piped stdin and a host without msb keep the old behaviour.
+maybe_register_first_use() {
+  local dry_run=$1 source=$2
+  [ "$dry_run" -eq 0 ] || return 0
+  [ "$PROVIDER_AUTH_KIND" = key ] || return 0
+  [ -t 0 ] || return 0
+  command -v msb >/dev/null 2>&1 || return 0
+  if key_available; then
+    return 0
+  fi
+  if [ "$source" = builtin ]; then
+    log "no provider is configured on this machine yet; pick one (asked once, then remembered)"
+    register_provider
+  else
+    log "no $PROVIDER_LABEL key is configured yet; asking for it before the launch"
+    store_key
+  fi
+}
+
 # --- interactive registration ---------------------------------------------
 
 choose_provider() {
@@ -767,18 +833,20 @@ register_provider() {
 
   if [ "$name" = custom ]; then
     register_custom
-    return 0
+  else
+    load_provider "$name"
+    case $PROVIDER_AUTH_KIND in
+      key) store_key ;;
+      oauth)
+        log "provider '$PROVIDER_NAME' logs in inside the sandbox; there is no host key to register"
+        log "launch '$PROG', then run '/login $PROVIDER_AUTH_ID' in pi"
+        ;;
+      manual) refuse_non_key_provider ;;
+    esac
   fi
 
-  load_provider "$name"
-  case $PROVIDER_AUTH_KIND in
-    key) store_key ;;
-    oauth)
-      log "provider '$PROVIDER_NAME' logs in inside the sandbox; there is no host key to register"
-      log "launch '$PROG$PROVIDER_FLAG', then run '/login $PROVIDER_AUTH_ID' in pi"
-      ;;
-    manual) refuse_non_key_provider ;;
-  esac
+  record_default_provider
+  log "plain '$PROG' launches now use provider '$PROVIDER_NAME' (pick another one with --provider)"
 }
 
 # --- rendering -------------------------------------------------------------
@@ -951,10 +1019,12 @@ main() {
       -p | --provider)
         [ $# -ge 2 ] || die "$1 needs a value"
         provider=$2
+        explicit_provider=1
         shift 2
         ;;
       --provider=*)
         provider=${1#*=}
+        explicit_provider=1
         shift
         ;;
       --dry-run)
@@ -985,17 +1055,43 @@ main() {
     esac
   done
 
+  # Resolve the provider before anything uses it: --provider wins, then
+  # MICROPIBOX_PROVIDER, then the provider registered on this machine, then the
+  # built-in default. `source` records which of those it was: an explicit choice
+  # asks for a missing key, an unconfigured machine gets the provider chooser.
+  local source=builtin
+  if [ -n "$provider" ]; then
+    source=flag
+  elif [ -n "${MICROPIBOX_PROVIDER:-}" ]; then
+    provider=$MICROPIBOX_PROVIDER
+    source=env
+  else
+    provider=$(registered_provider)
+    [ -n "$provider" ] && source=registered
+  fi
+  [ -n "$provider" ] || provider=$DEFAULT_PROVIDER
+  # What a plain launch (no --provider) uses: the "(default)" marker and the
+  # "pass --provider" hints follow it.
+  ACTIVE_DEFAULT=$provider
+
   if [ "$list" -eq 1 ]; then
     list_providers
     exit 0
   fi
 
   if [ "$register" -eq 1 ]; then
-    register_provider "$provider"
+    # Only an explicit --provider (or MICROPIBOX_PROVIDER) preselects one; a bare
+    # --register-provider always shows the chooser.
+    if [ "$source" = flag ] || [ "$source" = env ]; then
+      register_provider "$provider"
+    else
+      register_provider
+    fi
     exit 0
   fi
 
-  load_provider "${provider:-${MICROPIBOX_PROVIDER:-$DEFAULT_PROVIDER}}"
+  load_provider "$provider"
+
 
   if [ "$forget" -eq 1 ]; then
     refuse_non_key_provider
@@ -1029,6 +1125,8 @@ main() {
   # A provider that needs more host values than one key cannot be rendered into
   # a working sandbox, so say so instead of launching a broken one.
   [ "$PROVIDER_AUTH_KIND" = manual ] && refuse_non_key_provider
+
+  maybe_register_first_use "$dry_run" "$source"
 
   [ -n "$workdir" ] || workdir=$PWD
   [ -d "$workdir" ] || die "workdir not found: $workdir"
