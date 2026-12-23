@@ -1,0 +1,10 @@
+{
+  "projects": [
+    {
+      "id": "@@PROJECT_ID@@",
+      "name": "@@NAME@@",
+      "path": "@@GUEST_WORKDIR@@",
+      "createdAt": "@@CREATED_AT@@"
+    }
+  ]
+}

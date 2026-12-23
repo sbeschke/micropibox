@@ -1,0 +1,98 @@
+# micropibox sandbox definition.
+#
+# This file is a template. bin/micropibox renders it with the sandbox name and
+# the host project directory (mounted at /workspace) and hands the result to
+# `msb run`. Edit this template, not a rendered copy.
+#
+# The host must export INFERENCE_COOP_API_KEY (bin/micropibox does) so that
+# microsandbox can resolve the secret placeholder inside the guest.
+image: "node:24.24.0-bookworm"
+cpus: 4
+memory: "4G"
+workdir: "@@GUEST_WORKDIR@@"
+shell: "/bin/bash"
+user: "root"
+hostname: "@@NAME@@"
+cmd: ["/bin/bash"]
+
+labels:
+  app: "micropibox"
+  sandbox: "@@NAME@@"
+
+mounts:
+  - bind: "@@WORKDIR@@"
+    target: "@@GUEST_WORKDIR@@"
+
+ports:
+  - "127.0.0.1:3000:3000"
+  - "127.0.0.1:8504:8504"
+
+network: public
+
+# The inference gateway key stays on the host. microsandbox injects the
+# placeholder $MSB_INFERENCE_COOP_API_KEY into the guest and substitutes the
+# real value only in Authorization headers sent to gateway.inference.coop.
+secrets:
+  INFERENCE_COOP_API_KEY:
+    allow:
+      - "gateway.inference.coop"
+    substitution:
+      headers: true
+      header_fields:
+        - "authorization"
+
+patches:
+  - mkdir: { path: "/root/.pi-web", mode: "0755" }
+  - mkdir: { path: "/root/.pi-web/logs", mode: "0755" }
+  - mkdir: { path: "/root/.pi/agent", mode: "0755" }
+  - mkdir: { path: "/root/.config/pi-web", mode: "0755" }
+  - copy_file:
+      src: "./config/bashrc"
+      dst: "/root/.bashrc"
+      mode: "0644"
+      replace: true
+  - copy_file:
+      src: "./config/models.json"
+      dst: "/root/.pi/agent/models.json"
+      mode: "0644"
+      replace: true
+  - copy_file:
+      src: "./config/auth.json"
+      dst: "/root/.pi/agent/auth.json"
+      mode: "0600"
+      replace: true
+  - copy_file:
+      src: "./config/trust.json"
+      dst: "/root/.pi/agent/trust.json"
+      mode: "0644"
+      replace: true
+  - copy_file:
+      src: "./config/pi-web.json"
+      dst: "/root/.config/pi-web/config.json"
+      mode: "0644"
+      replace: true
+  - copy_file:
+      src: "./config/projects.json"
+      dst: "/root/.pi-web/projects.json"
+      mode: "0644"
+      replace: true
+  - copy_file:
+      src: "./scripts/bootstrap.sh"
+      dst: "/root/.pi-web/bootstrap.sh"
+      mode: "0755"
+      replace: true
+  - copy_file:
+      src: "./scripts/boot.sh"
+      dst: "/root/.pi-web/boot.sh"
+      mode: "0755"
+      replace: true
+  - copy_file:
+      src: "./scripts/start-manual.sh"
+      dst: "/root/.pi-web/start-manual.sh"
+      mode: "0755"
+      replace: true
+  - copy_file:
+      src: "./scripts/stop-manual.sh"
+      dst: "/root/.pi-web/stop-manual.sh"
+      mode: "0755"
+      replace: true

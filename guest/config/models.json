@@ -1,0 +1,15 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "inference-coop": {
+      "baseUrl": "https://gateway.inference.coop/v1",
+      "api": "openai-completions",
+      "models": [
+        { "id": "deepseek-flash-green" },
+        { "id": "glm-flash-green" },
+        { "id": "deepseek-flash-tee" },
+        { "id": "glm-tee" }
+      ]
+    }
+  }
+}

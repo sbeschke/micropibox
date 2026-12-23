@@ -1,0 +1,16 @@
+# ~/.bashrc: executed by bash(1) for non-login shells.
+
+# >>> micropibox services >>>
+# The sandbox boots into an interactive bash. On the first shell of every boot
+# this provisions the guest once per rootfs and starts PI WEB and beads-ui
+# before the prompt appears. The started marker lives in tmpfs, so it is gone
+# on the next boot and the services are started again.
+if [ -z "${MICROPIBOX_BOOTED:-}" ] && [ -x /root/.pi-web/boot.sh ]; then
+  export MICROPIBOX_BOOTED=1
+  if [ ! -e /dev/shm/micropibox.started ]; then
+    if /root/.pi-web/boot.sh; then
+      : > /dev/shm/micropibox.started
+    fi
+  fi
+fi
+# <<< micropibox services <<<

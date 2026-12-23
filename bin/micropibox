@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# micropibox — launch a disposable pi sandbox for the project in the current
+# directory.
+#
+# The sandbox name and the host directory that is mounted at /workspace are
+# derived from the directory this command is run in; both can be overridden.
+#
+# This is a HOST-side command. It renders a Sandboxfile for the project into a
+# per-sandbox state directory, then hands it to `msb run`. The inference.coop
+# API key is read from the desktop keyring (or the environment) and reaches the
+# guest only as a microsandbox secret placeholder.
+set -euo pipefail
+
+PROG=${0##*/}
+REPO_ROOT=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)
+
+SECRET_SERVICE=${SECRET_SERVICE:-inference-coop}
+SECRET_LABEL=${SECRET_LABEL:-"inference.coop API key"}
+STATE_ROOT=${MICROPIBOX_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/micropibox}
+GUEST_WORKDIR=/workspace
+BEADS_PORT=3000
+PI_WEB_PORT=8504
+
+log() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die() {
+  printf '%s: error: %s\n' "$PROG" "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<USAGE
+Usage: $PROG [options] [-- <extra msb run arguments>]
+
+Launches a pi sandbox (PI WEB + beads-ui) for one project directory.
+The sandbox name and the mounted workdir are derived from the current
+directory: name = sanitized directory name, workdir = the directory itself.
+
+Options:
+  -n, --name NAME      sandbox name (default: derived from the workdir)
+  -w, --workdir DIR    host directory to mount at $GUEST_WORKDIR (default: \$PWD)
+      --dry-run        render the sandbox definition, print it, start nothing
+      --store-key      prompt for the inference.coop API key and store it
+      --forget-key     delete the stored API key
+  -h, --help           show this message
+
+Anything after "--" is passed through to \`msb run\` unchanged.
+
+Environment:
+  MICROPIBOX_HOME        per-sandbox state root (default: \$XDG_STATE_HOME/micropibox,
+                         normally ~/.local/state/micropibox)
+  SECRET_SERVICE         keyring "service" attribute (default: $SECRET_SERVICE)
+  SECRET_LABEL           keyring item label used by --store-key
+  INFERENCE_COOP_API_KEY if set to a real key it is used as-is; the keyring is
+                         not consulted (handy for CI)
+USAGE
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "$2"
+}
+
+require_secret_tool() {
+  require_cmd secret-tool \
+    "secret-tool not found; install it with 'sudo apt install libsecret-tools' (or set INFERENCE_COOP_API_KEY directly)"
+}
+
+store_key() {
+  require_secret_tool
+  [ -t 0 ] || die "--store-key needs an interactive terminal"
+
+  local key confirm
+  printf 'inference.coop API key (input hidden): ' >&2
+  read -rs key || die "could not read the key"
+  printf '\nconfirm by pasting it again: ' >&2
+  read -rs confirm || die "could not read the confirmation"
+  printf '\n'
+
+  [ -n "$key" ] || die "empty key; nothing stored"
+  [ "$key" = "$confirm" ] || die "the two inputs differ; nothing stored"
+  unset confirm
+
+  printf '%s' "$key" | secret-tool store --label="$SECRET_LABEL" service "$SECRET_SERVICE" \
+    || die "secret-tool store failed (is a Secret Service daemon such as gnome-keyring running?)"
+  unset key
+
+  log "stored the key in the keyring (service=$SECRET_SERVICE)"
+}
+
+forget_key() {
+  require_secret_tool
+  secret-tool clear service "$SECRET_SERVICE" >/dev/null 2>&1 \
+    && log "removed the stored key (service=$SECRET_SERVICE)" \
+    || log "no stored key found (service=$SECRET_SERVICE)"
+}
+
+lookup_key() {
+  local key
+  key=$(secret-tool lookup service "$SECRET_SERVICE" 2>/dev/null) \
+    || die "no key found in the keyring (service=$SECRET_SERVICE); store one with '$PROG --store-key'"
+  printf '%s' "$key"
+}
+
+# True if $1 is a microsandbox placeholder such as $MSB_INFERENCE_COOP_API_KEY
+# rather than a real secret. Inside the guest that placeholder is what the
+# variable holds, so it must never be forwarded to msb as a key.
+is_placeholder() {
+  case $1 in
+    '$'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_key() {
+  [ -n "$1" ] || die "the API key is empty; re-run '$PROG --store-key'"
+  is_placeholder "$1" && die "the API key is an unexpanded microsandbox placeholder, not a real key"
+  case $1 in
+    *[[:space:]]*) die "the API key contains whitespace; check for stray quoting in the keyring entry" ;;
+  esac
+  return 0
+}
+
+new_uuid() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen
+  elif [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  else
+    die "no uuidgen and no /proc/sys/kernel/random/uuid; cannot generate a project id"
+  fi
+}
+
+# Stable, short hash of a string (used to disambiguate sandboxes).
+path_hash() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -c1-6
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | cut -c1-6
+  else
+    printf '%s' "$1" | cksum | cut -d' ' -f1
+  fi
+}
+
+# Escape a string for a sed replacement that uses '|' as the delimiter.
+esc() { printf '%s' "$1" | sed -e 's/[\\|&]/\\&/g'; }
+
+# Render @@TOKEN@@ placeholders in $1 into $2.
+render() {
+  local src=$1 dst=$2
+  sed -e "s|@@NAME@@|$(esc "$name")|g" \
+    -e "s|@@WORKDIR@@|$(esc "$workdir")|g" \
+    -e "s|@@GUEST_WORKDIR@@|$(esc "$GUEST_WORKDIR")|g" \
+    -e "s|@@PROJECT_ID@@|$(esc "$project_id")|g" \
+    -e "s|@@CREATED_AT@@|$(esc "$created_at")|g" \
+    "$src" >"$dst"
+}
+
+main() {
+  local name='' workdir='' dry_run=0 explicit_name=0
+  local passthrough=()
+
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --store-key)
+        store_key
+        exit 0
+        ;;
+      --forget-key)
+        forget_key
+        exit 0
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      -n | --name)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        name=$2
+        explicit_name=1
+        shift 2
+        ;;
+      --name=*)
+        name=${1#*=}
+        explicit_name=1
+        shift
+        ;;
+      -w | --workdir)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        workdir=$2
+        shift 2
+        ;;
+      --workdir=*)
+        workdir=${1#*=}
+        shift
+        ;;
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      --)
+        shift
+        passthrough=("$@")
+        break
+        ;;
+      -*)
+        usage >&2
+        die "unknown option: $1"
+        ;;
+      *)
+        usage >&2
+        die "unexpected argument: $1 (use -- to pass extra msb run arguments)"
+        ;;
+    esac
+  done
+
+  [ -n "$workdir" ] || workdir=$PWD
+  [ -d "$workdir" ] || die "workdir not found: $workdir"
+  workdir=$(cd -- "$workdir" && pwd -P)
+
+  if [ -z "$name" ]; then
+    name=$(printf '%s' "${workdir##*/}" | tr '[:upper:]' '[:lower:]' \
+      | sed -e 's/[^a-z0-9]\+/-/g' -e 's/^-//' -e 's/-$//')
+    [ -n "$name" ] || name=pi-sandbox
+    if [ ${#name} -gt 32 ]; then
+      name="${name:0:32}"
+      name="${name%-}"
+      name="$name-$(path_hash "$workdir")"
+    fi
+  else
+    case $name in
+      *[!a-z0-9-]* | -* | *- | '')
+        die "invalid sandbox name '$name': use lowercase letters, digits and '-'"
+        ;;
+    esac
+  fi
+
+  local state_dir="$STATE_ROOT/$name"
+  if [ -f "$state_dir/.workdir" ] && [ "$(cat "$state_dir/.workdir")" != "$workdir" ]; then
+    if [ "$explicit_name" -eq 1 ]; then
+      die "sandbox '$name' already exists for $workdir; pick another name with --name"
+    fi
+    # Same directory basename, different project: disambiguate by path.
+    name="$name-$(path_hash "$workdir")"
+    state_dir="$STATE_ROOT/$name"
+  fi
+
+  mkdir -p "$state_dir/config" "$state_dir/scripts"
+
+  local project_id created_at
+  [ -s "$state_dir/.project-id" ] || new_uuid >"$state_dir/.project-id"
+  project_id=$(cat "$state_dir/.project-id")
+  [ -s "$state_dir/.created-at" ] || date -u +%Y-%m-%dT%H:%M:%S.000Z >"$state_dir/.created-at"
+  created_at=$(cat "$state_dir/.created-at")
+
+  render "$REPO_ROOT/Sandboxfile.in" "$state_dir/Sandboxfile"
+  render "$REPO_ROOT/guest/config/projects.json.in" "$state_dir/config/projects.json"
+
+  cp "$REPO_ROOT/guest/config/auth.json" \
+    "$REPO_ROOT/guest/config/models.json" \
+    "$REPO_ROOT/guest/config/pi-web.json" \
+    "$REPO_ROOT/guest/config/trust.json" \
+    "$state_dir/config/"
+  cp "$REPO_ROOT/guest/config/bashrc" "$state_dir/config/bashrc"
+  cp "$REPO_ROOT/guest/scripts/bootstrap.sh" \
+    "$REPO_ROOT/guest/scripts/boot.sh" \
+    "$REPO_ROOT/guest/scripts/start-manual.sh" \
+    "$REPO_ROOT/guest/scripts/stop-manual.sh" \
+    "$state_dir/scripts/"
+  chmod 0755 "$state_dir/scripts/"*.sh
+
+  printf '%s\n' "$workdir" >"$state_dir/.workdir"
+  printf '%s\n' "$name" >"$state_dir/.name"
+
+  if [ "$dry_run" -eq 1 ]; then
+    printf 'sandbox: %s\n' "$name"
+    printf 'workdir: %s -> %s\n' "$workdir" "$GUEST_WORKDIR"
+    printf 'state:   %s\n' "$state_dir"
+    local cmd=(msb run --file "$state_dir/Sandboxfile" --name "$name")
+    printf 'command:'
+    printf ' %q' "${cmd[@]}"
+    if [ ${#passthrough[@]} -gt 0 ]; then
+      printf ' %q' "${passthrough[@]}"
+    fi
+    printf '\n'
+    exit 0
+  fi
+
+  require_cmd msb "msb not found in PATH; install microsandbox first (see README.md)"
+
+  local key=''
+  if [ -n "${INFERENCE_COOP_API_KEY:-}" ]; then
+    if is_placeholder "$INFERENCE_COOP_API_KEY"; then
+      log "ignoring INFERENCE_COOP_API_KEY from the environment: placeholder, not a real key"
+    else
+      log "using INFERENCE_COOP_API_KEY from the environment"
+      key=$INFERENCE_COOP_API_KEY
+    fi
+  fi
+  if [ -z "$key" ]; then
+    require_secret_tool
+    log "reading the key from the keyring (service=$SECRET_SERVICE)"
+    key=$(lookup_key)
+    validate_key "$key"
+  fi
+
+  # Exported in this process only, so it reaches msb (and the sandbox secrets
+  # machinery) without appearing in any command line or shell history.
+  INFERENCE_COOP_API_KEY=$key
+  export INFERENCE_COOP_API_KEY
+  unset key
+
+  cd -- "$state_dir"
+  log "starting sandbox '$name' for $workdir"
+  log "PI WEB http://127.0.0.1:$PI_WEB_PORT  |  beads-ui http://127.0.0.1:$BEADS_PORT"
+  exec msb run --file "$state_dir/Sandboxfile" --name "$name" ${passthrough[@]+"${passthrough[@]}"}
+}
+
+main "$@"

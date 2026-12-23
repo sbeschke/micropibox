@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "micropibox",
+  "project_id": "7f9322ff-0541-4208-9cf2-e0d35fe5d798"
+}
