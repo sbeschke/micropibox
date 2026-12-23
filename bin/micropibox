@@ -39,6 +39,8 @@ Options:
   -n, --name NAME      sandbox name (default: derived from the workdir)
   -w, --workdir DIR    host directory to mount at $GUEST_WORKDIR (default: \$PWD)
       --dry-run        render the sandbox definition, print it, start nothing
+      --check-key      check the key (keyring or environment) against the gateway and exit
+      --skip-key-check do not check the key against the gateway before launching
       --store-key      prompt for the inference.coop API key and store it
       --forget-key     delete the stored API key
   -h, --help           show this message
@@ -50,8 +52,11 @@ Environment:
                          normally ~/.local/state/micropibox)
   SECRET_SERVICE         keyring "service" attribute (default: $SECRET_SERVICE)
   SECRET_LABEL           keyring item label used by --store-key
-  INFERENCE_COOP_API_KEY if set to a real key it is used as-is; the keyring is
-                         not consulted (handy for CI)
+  INFERENCE_COOP_API_KEY a usable key here wins over the keyring (handy for CI);
+                         an unusable one is ignored with a warning and the
+                         keyring is read instead
+  KEY_CHECK_URL          endpoint the key check queries (default:
+                         https://gateway.inference.coop/v1/models)
 USAGE
 }
 
@@ -93,10 +98,12 @@ forget_key() {
     || log "no stored key found (service=$SECRET_SERVICE)"
 }
 
+# Print the stored key, or nothing (with a non-zero status) when the keyring has
+# no entry: the caller decides how to report that.
 lookup_key() {
   local key
-  key=$(secret-tool lookup service "$SECRET_SERVICE" 2>/dev/null) \
-    || die "no key found in the keyring (service=$SECRET_SERVICE); store one with '$PROG --store-key'"
+  key=$(secret-tool lookup service "$SECRET_SERVICE" 2>/dev/null) || return 1
+  [ -n "$key" ] || return 1
   printf '%s' "$key"
 }
 
@@ -110,13 +117,102 @@ is_placeholder() {
   esac
 }
 
-validate_key() {
-  [ -n "$1" ] || die "the API key is empty; re-run '$PROG --store-key'"
-  is_placeholder "$1" && die "the API key is an unexpanded microsandbox placeholder, not a real key"
-  case $1 in
-    *[[:space:]]*) die "the API key contains whitespace; check for stray quoting in the keyring entry" ;;
+# Print why $1 would not work as the API key (empty output means it looks
+# usable). Reported rather than fatal so a caller can fall through to another
+# source instead of dying on a stale value.
+key_problem() {
+  local key=$1
+  [ -n "$key" ] || { printf '%s' 'the API key is empty'; return 0; }
+  if is_placeholder "$key"; then
+    printf '%s' 'the API key is an unexpanded microsandbox placeholder, not a real key'
+    return 0
+  fi
+  case $key in
+    *[[:space:]]*)
+      printf '%s' 'the API key contains whitespace or stray quoting'
+      return 0
+      ;;
+    sk-*) ;;
+    *)
+      printf '%s' "the API key does not start with 'sk-', which the inference.coop gateway requires"
+      return 0
+      ;;
+  esac
+  case $key in
+    *[\"\\]*)
+      printf '%s' 'the API key contains quote or backslash characters'
+      return 0
+      ;;
   esac
   return 0
+}
+
+# Fatal form of key_problem: explain the problem and the fix for its source
+# ($2), which is the keyring, e.g. "keyring, service=inference-coop".
+validate_key() {
+  local key=$1 source=${2:-keyring} problem
+  problem=$(key_problem "$key")
+  [ -z "$problem" ] && return 0
+  die "$problem ($source); re-run '$PROG --forget-key' then '$PROG --store-key'"
+}
+
+# Resolve the API key and print it on stdout. The environment wins, but only
+# when it holds a usable key: a stale or malformed INFERENCE_COOP_API_KEY must
+# not shadow a good keyring entry (diagnostics go to stderr, so
+# "$(acquire_key)" stays clean).
+acquire_key() {
+  local key='' problem=''
+  if [ -n "${INFERENCE_COOP_API_KEY:-}" ]; then
+    problem=$(key_problem "$INFERENCE_COOP_API_KEY")
+    if [ -z "$problem" ]; then
+      log "using INFERENCE_COOP_API_KEY from the environment"
+      key=$INFERENCE_COOP_API_KEY
+    else
+      log "ignoring INFERENCE_COOP_API_KEY from the environment: $problem"
+    fi
+  fi
+  if [ -z "$key" ]; then
+    require_secret_tool
+    log "reading the key from the keyring (service=$SECRET_SERVICE)"
+    key=$(lookup_key) || die "no key found in the keyring (service=$SECRET_SERVICE); store one with '$PROG --store-key'"
+    validate_key "$key" "keyring, service=$SECRET_SERVICE"
+  fi
+  printf '%s' "$key"
+}
+
+KEY_CHECK_URL=${KEY_CHECK_URL:-https://gateway.inference.coop/v1/models}
+
+# Ask the gateway whether it accepts a key: 0 = accepted, 1 = rejected, 2 = could
+# not check (no curl, offline, unexpected status). The key is fed to curl on
+# stdin, so it never shows up in argv or the shell history.
+verify_key() {
+  command -v curl >/dev/null 2>&1 || return 2
+  local code
+  code=$(printf 'url = "%s"\nheader = "Authorization: Bearer %s"\n' \
+      "$KEY_CHECK_URL" "$1" \
+    | curl -sS -m 20 -K - -o /dev/null -w '%{http_code}' 2>/dev/null) || return 2
+  case $code in
+    2??) return 0 ;;
+    401 | 403) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+# A rejected key means every model call inside the sandbox will fail with a 401,
+# so refuse to launch. An inconclusive check only warns: the user may be offline.
+verify_key_or_warn() {
+  local rc=0
+  verify_key "$1" || rc=$?
+  case $rc in
+    0) log "the inference.coop gateway accepts the key" ;;
+    1)
+      log "microsandbox resolves the secret when it creates the sandbox, so a fixed key only reaches a fresh sandbox"
+      die "the inference.coop gateway rejected the key (401/403); store a working one with '$PROG --forget-key' then '$PROG --store-key', remove the existing sandbox, and launch again"
+      ;;
+    *)
+      log "warning: could not check the key against $KEY_CHECK_URL (offline?); continuing (--skip-key-check silences this)"
+      ;;
+  esac
 }
 
 new_uuid() {
@@ -155,7 +251,7 @@ render() {
 }
 
 main() {
-  local name='' workdir='' dry_run=0 explicit_name=0
+  local name='' workdir='' dry_run=0 explicit_name=0 check_key=0 skip_check=0
   local passthrough=()
 
   while [ $# -gt 0 ]; do
@@ -196,6 +292,14 @@ main() {
         dry_run=1
         shift
         ;;
+      --check-key)
+        check_key=1
+        shift
+        ;;
+      --skip-key-check)
+        skip_check=1
+        shift
+        ;;
       --)
         shift
         passthrough=("$@")
@@ -211,6 +315,18 @@ main() {
         ;;
     esac
   done
+
+  if [ "$check_key" -eq 1 ]; then
+    local checked rc=0
+    checked=$(acquire_key)
+    verify_key "$checked" || rc=$?
+    case $rc in
+      0) log "the inference.coop gateway accepts the key" ;;
+      1) die "the inference.coop gateway rejected the key (401/403); store a working one with '$PROG --forget-key' then '$PROG --store-key'" ;;
+      *) die "could not check the key against $KEY_CHECK_URL (curl missing or the network failed)" ;;
+    esac
+    exit 0
+  fi
 
   [ -n "$workdir" ] || workdir=$PWD
   [ -d "$workdir" ] || die "workdir not found: $workdir"
@@ -286,20 +402,12 @@ main() {
 
   require_cmd msb "msb not found in PATH; install microsandbox first (see README.md)"
 
-  local key=''
-  if [ -n "${INFERENCE_COOP_API_KEY:-}" ]; then
-    if is_placeholder "$INFERENCE_COOP_API_KEY"; then
-      log "ignoring INFERENCE_COOP_API_KEY from the environment: placeholder, not a real key"
-    else
-      log "using INFERENCE_COOP_API_KEY from the environment"
-      key=$INFERENCE_COOP_API_KEY
-    fi
-  fi
-  if [ -z "$key" ]; then
-    require_secret_tool
-    log "reading the key from the keyring (service=$SECRET_SERVICE)"
-    key=$(lookup_key)
-    validate_key "$key"
+  local key
+  key=$(acquire_key)
+  if [ "$skip_check" -eq 1 ]; then
+    log "skipping the gateway key check (--skip-key-check)"
+  else
+    verify_key_or_warn "$key"
   fi
 
   # Exported in this process only, so it reaches msb (and the sandbox secrets

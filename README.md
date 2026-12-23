@@ -84,6 +84,7 @@ Other options:
 
 ```sh
 micropibox --dry-run     # render the definition, print the msb command, start nothing
+micropibox --check-key   # ask the gateway whether the key (keyring or env) works
 micropibox --forget-key  # delete the stored API key (do this before rotating)
 micropibox --help
 ```
@@ -102,7 +103,8 @@ beads-ui, waits for both ports, prints the summary, and returns to bash.
 - Sandbox state: `~/.local/state/micropibox/<name>/` (`MICROPIBOX_HOME`
   overrides the root).
 - Guest logs: `/root/.pi-web/logs/` (`bootstrap.log`, `autostart.log`, `web.log`,
-  `sessiond.log`, `beads-ui.log`).
+  `sessiond.log`, `beads-ui.log`, and `credential-check.json` with the last
+  gateway response to the boot-time key check).
 - `log` and `state` directories are host/guest-local; nothing is written into
   the project tree except by the tools you run in the sandbox.
 
@@ -123,8 +125,47 @@ only when it creates a sandbox. After editing `Sandboxfile.in` or
   real key. The file lives in the guest rootfs (not in `/workspace`) and
   contains no secret.
 - Set `INFERENCE_COOP_API_KEY` to a real value in the environment to bypass the
-  keyring (e.g. CI). Placeholder values are ignored with a warning.
+  keyring (e.g. CI). The variable only wins when it holds a usable key (starts
+  with `sk-`, no whitespace, not a placeholder); otherwise `micropibox` prints
+  why it ignored it and falls back to the keyring, so a stale export in your
+  shell cannot shadow a key you just stored.
 - Never commit a key. If a key may have been exposed, rotate it.
+
+### Rotating or fixing the key
+
+microsandbox resolves a secret when it creates the sandbox, so the guest keeps
+whatever key was current at that moment. After `micropibox --store-key`, remove
+the existing sandbox (e.g. `msb remove micropibox` from its state directory) and
+launch again; otherwise pi keeps using the old value.
+
+`micropibox` checks the key before launching and refuses to start a sandbox the
+gateway would reject (`--skip-key-check` overrides this, `--check-key` runs only
+the check). The guest repeats the check on every boot and prints it in the boot
+summary, so a 401 in pi is reported as *which* half broke:
+
+| where | what it proves |
+| ----- | -------------- |
+| host check (`micropibox`, before launch) | the stored key itself is accepted by the gateway |
+| guest check (boot summary) | the key the sandbox holds is accepted *after* microsandbox substitution |
+
+- Host check fails: the keyring entry is wrong or stale. `micropibox
+  --forget-key`, `--store-key`, then recreate the sandbox.
+- Host check fails right after `--store-key`, with a message about the key not
+  starting with `sk-`: an `INFERENCE_COOP_API_KEY` exported in your shell was
+  used instead of the keyring. Check where it leaks from (`grep -n
+  INFERENCE_COOP_API_KEY ~/.bashrc ~/.profile ~/.bash_profile ~/.zshrc`), then
+  `unset INFERENCE_COOP_API_KEY`; current versions ignore an unusable variable
+  and read the keyring anyway. A key exported from a dotfile is a leak; rotate
+  it and keep it only in the keyring.
+- Host check passes but the guest check fails: the sandbox holds an older key,
+  or microsandbox did not substitute the placeholder into the `Authorization`
+  header. Recreate the sandbox first; if the guest check still fails with the
+  same message, substitution is not happening and pi should not rely on it
+  (`/root/.pi/agent/auth.json` can temporarily hold the real key instead).
+- Both pass but pi still returns 401: inspect
+  `/root/.pi-web/logs/sessiond.log`; the request is reaching the gateway with a
+  key the gateway rejects, which points at pi's credential handling, not at
+  microsandbox.
 
 ## Known limits
 
