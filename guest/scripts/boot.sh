@@ -13,6 +13,17 @@ LOG_DIR="$DATA_DIR/logs"
 PI_WEB_PORT=8504
 BEADS_PORT=3000
 
+# Provider metadata rendered by micropibox at sandbox creation. The defaults
+# match the inference.coop provider, so a guest without the file (an older
+# sandbox) keeps its behaviour.
+PROVIDER_NAME=inference-coop
+PROVIDER_LABEL="inference.coop"
+PROVIDER_SECRET_NAME=INFERENCE_COOP_API_KEY
+PROVIDER_CHECK_URL=https://gateway.inference.coop/v1/models
+if [ -r "$DATA_DIR/provider.env" ]; then
+  . "$DATA_DIR/provider.env"
+fi
+
 mkdir -p "$LOG_DIR"
 
 log() { printf '[micropibox] %s\n' "$*" >&2; }
@@ -47,16 +58,30 @@ run_visible() {
   return "$status"
 }
 
-# Prove that the gateway accepts the credential this sandbox holds. Inside the
-# guest INFERENCE_COOP_API_KEY is only the microsandbox placeholder; microsandbox
-# swaps in the host key for Authorization headers sent to gateway.inference.coop.
-# A failure here means either the sandbox holds a key the gateway rejects (it is
+# Prove that the provider accepts the credential this sandbox holds. Inside the
+# guest the key variable only holds the microsandbox placeholder; microsandbox
+# swaps in the host key for Authorization headers sent to the provider's host.
+# A failure here means either the sandbox holds a key the provider rejects (it is
 # resolved when the sandbox is created) or substitution did not happen, so every
 # model call in pi would fail with 401. Never fatal: log the evidence and go on.
 check_credential() {
-  local placeholder=${INFERENCE_COOP_API_KEY:-} code
+  local placeholder code
+  case $PROVIDER_SECRET_NAME in
+    [A-Z_]*) ;;
+    *)
+      log "credential check skipped: provider metadata is malformed (PROVIDER_SECRET_NAME '$PROVIDER_SECRET_NAME')"
+      return 0
+      ;;
+  esac
+  case $PROVIDER_SECRET_NAME in
+    *[!A-Z0-9_]*)
+      log "credential check skipped: provider metadata is malformed (PROVIDER_SECRET_NAME '$PROVIDER_SECRET_NAME')"
+      return 0
+      ;;
+  esac
+  eval "placeholder=\${$PROVIDER_SECRET_NAME:-}"
   if [ -z "$placeholder" ]; then
-    log "credential check skipped: INFERENCE_COOP_API_KEY is not set in the guest"
+    log "credential check skipped: $PROVIDER_SECRET_NAME is not set in the guest"
     return 0
   fi
   if ! command -v curl >/dev/null 2>&1; then
@@ -66,14 +91,14 @@ check_credential() {
   code=$(curl -sS -m 20 -o "$LOG_DIR/credential-check.json" \
     -w '%{http_code}' \
     -H "Authorization: Bearer $placeholder" \
-    https://gateway.inference.coop/v1/models 2>"$LOG_DIR/credential-check.err") || code=000
+    "$PROVIDER_CHECK_URL" 2>"$LOG_DIR/credential-check.err") || code=000
   case $code in
     2??)
       : >"$LOG_DIR/credential-check.json"
-      log "credential check passed: the gateway accepts this sandbox's key"
+      log "credential check passed: $PROVIDER_LABEL accepts this sandbox's key"
       ;;
     *)
-      log "credential check FAILED (HTTP $code): the gateway does not accept the key this sandbox holds"
+      log "credential check FAILED (HTTP $code): $PROVIDER_LABEL does not accept the key this sandbox holds"
       log "  response: $(head -c 300 "$LOG_DIR/credential-check.json" 2>/dev/null)"
       log "  model calls in pi will fail with 401; the key is fixed when the sandbox is created,"
       log "  so store a working key on the host and recreate the sandbox (see README)"
@@ -107,6 +132,7 @@ if run_visible "$LOG_DIR/autostart.log" "$DATA_DIR/start-manual.sh"; then
   log "sandbox \"$(hostname)\" is ready"
   log "  PI WEB    http://127.0.0.1:$PI_WEB_PORT"
   log "  beads-ui  http://127.0.0.1:$BEADS_PORT"
+  log "  provider  $PROVIDER_LABEL ($PROVIDER_NAME)"
   log "  workspace /workspace (your mounted project)"
   log "  logs      $LOG_DIR  |  stop: $DATA_DIR/stop-manual.sh"
 else

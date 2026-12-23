@@ -1,11 +1,12 @@
 # micropibox sandbox definition.
 #
-# This file is a template. bin/micropibox renders it with the sandbox name and
-# the host project directory (mounted at /workspace) and hands the result to
-# `msb run`. Edit this template, not a rendered copy.
+# This file is a template. bin/micropibox renders it with the sandbox name, the
+# host project directory (mounted at /workspace) and the selected model provider
+# and hands the result to `msb run`. Edit this template, not a rendered copy.
 #
-# The host must export INFERENCE_COOP_API_KEY (bin/micropibox does) so that
+# The host must export the provider's key variable (bin/micropibox does) so that
 # microsandbox can resolve the secret placeholder inside the guest.
+# provider: @@PROVIDER_NAME@@ (@@PROVIDER_LABEL@@)
 image: "node:24.24.0-bookworm"
 cpus: 4
 memory: "4G"
@@ -29,13 +30,13 @@ ports:
 
 network: public
 
-# The inference gateway key stays on the host. microsandbox injects the
-# placeholder $MSB_INFERENCE_COOP_API_KEY into the guest and substitutes the
-# real value only in Authorization headers sent to gateway.inference.coop.
+# The provider key stays on the host. microsandbox injects the placeholder
+# $MSB_@@SECRET_NAME@@ into the guest and substitutes the real value only in
+# Authorization headers sent to @@GATEWAY_HOST@@.
 secrets:
-  INFERENCE_COOP_API_KEY:
+  @@SECRET_NAME@@:
     allow:
-      - "gateway.inference.coop"
+      - "@@GATEWAY_HOST@@"
     substitution:
       headers: true
       header_fields:
@@ -74,6 +75,11 @@ patches:
   - copy_file:
       src: "./config/projects.json"
       dst: "/root/.pi-web/projects.json"
+      mode: "0644"
+      replace: true
+  - copy_file:
+      src: "./config/provider.env"
+      dst: "/root/.pi-web/provider.env"
       mode: "0644"
       replace: true
   - copy_file:

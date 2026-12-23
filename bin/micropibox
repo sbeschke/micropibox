@@ -6,16 +6,20 @@
 # derived from the directory this command is run in; both can be overridden.
 #
 # This is a HOST-side command. It renders a Sandboxfile for the project into a
-# per-sandbox state directory, then hands it to `msb run`. The inference.coop
+# per-sandbox state directory, then hands it to `msb run`. The model provider's
 # API key is read from the desktop keyring (or the environment) and reaches the
-# guest only as a microsandbox secret placeholder.
+# guest only as a microsandbox secret placeholder. A provider is a directory of
+# metadata (guest/providers/<name>/), so adding one needs no change to this
+# script.
 set -euo pipefail
 
 PROG=${0##*/}
 REPO_ROOT=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)
 
-SECRET_SERVICE=${SECRET_SERVICE:-inference-coop}
-SECRET_LABEL=${SECRET_LABEL:-"inference.coop API key"}
+DEFAULT_PROVIDER=inference-coop
+# Colon-separated list, searched in order; the first match wins. Extra
+# directories let a provider live outside the checkout.
+PROVIDERS_DIR=${MICROPIBOX_PROVIDERS_DIR:-$REPO_ROOT/guest/providers}
 STATE_ROOT=${MICROPIBOX_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/micropibox}
 GUEST_WORKDIR=/workspace
 BEADS_PORT=3000
@@ -38,25 +42,33 @@ directory: name = sanitized directory name, workdir = the directory itself.
 Options:
   -n, --name NAME      sandbox name (default: derived from the workdir)
   -w, --workdir DIR    host directory to mount at $GUEST_WORKDIR (default: \$PWD)
+  -p, --provider NAME  model provider to configure (default: $DEFAULT_PROVIDER)
+      --list-providers list the available providers and exit
       --dry-run        render the sandbox definition, print it, start nothing
-      --check-key      check the key (keyring or environment) against the gateway and exit
-      --skip-key-check do not check the key against the gateway before launching
-      --store-key      prompt for the inference.coop API key and store it
-      --forget-key     delete the stored API key
+      --check-key      check the key (keyring or environment) against the provider and exit
+      --skip-key-check do not check the key against the provider before launching
+      --store-key      prompt for the provider's API key and store it
+      --forget-key     delete the stored API key for the provider
   -h, --help           show this message
 
 Anything after "--" is passed through to \`msb run\` unchanged.
 
+Every keyring item is per provider, so providers do not share or overwrite keys.
+
 Environment:
   MICROPIBOX_HOME        per-sandbox state root (default: \$XDG_STATE_HOME/micropibox,
                          normally ~/.local/state/micropibox)
-  SECRET_SERVICE         keyring "service" attribute (default: $SECRET_SERVICE)
-  SECRET_LABEL           keyring item label used by --store-key
-  INFERENCE_COOP_API_KEY a usable key here wins over the keyring (handy for CI);
-                         an unusable one is ignored with a warning and the
-                         keyring is read instead
-  KEY_CHECK_URL          endpoint the key check queries (default:
-                         https://gateway.inference.coop/v1/models)
+  MICROPIBOX_PROVIDER    provider to use when --provider is not given
+  MICROPIBOX_PROVIDERS_DIR
+                         colon-separated provider directories, first match wins
+                         (default: $REPO_ROOT/guest/providers)
+  SECRET_SERVICE         override the keyring "service" attribute of the key
+                         (default: the provider's own service)
+  SECRET_LABEL           override the keyring item label used by --store-key
+  KEY_CHECK_URL          endpoint the key check queries (default: the provider's)
+  The provider's key variable (INFERENCE_COOP_API_KEY for the default provider,
+  see --list-providers) wins over the keyring when it holds a usable key; an
+  unusable one is ignored with a warning and the keyring is read instead.
 USAGE
 }
 
@@ -66,7 +78,161 @@ require_cmd() {
 
 require_secret_tool() {
   require_cmd secret-tool \
-    "secret-tool not found; install it with 'sudo apt install libsecret-tools' (or set INFERENCE_COOP_API_KEY directly)"
+    "secret-tool not found; install it with 'sudo apt install libsecret-tools' (or set $KEY_ENV directly)"
+}
+
+# Fatal provider definition problem, with the code to fix it.
+provider_error() {
+  die "provider '$PROVIDER_NAME' is invalid: $1 ($PROVIDER_DIR/provider.conf)"
+}
+
+# Reject values that would break a line in the rendered config, a shell
+# assignment or a YAML/JSON string.
+no_control_chars() {
+  case $2 in
+    *[[:cntrl:]]*) provider_error "$1 contains control characters" ;;
+  esac
+}
+
+# Load provider $1 into PROVIDER_* and the derived KEY_* variables.
+load_provider() {
+  local wanted=$1 dir='' rest
+
+  case $wanted in
+    '' | *[!a-z0-9-]* | -* | *-) die "invalid provider name '$wanted': use lowercase letters, digits and '-'" ;;
+  esac
+
+  rest=$PROVIDERS_DIR
+  while [ -n "$rest" ]; do
+    dir=${rest%%:*}
+    case $rest in
+      *:*) rest=${rest#*:} ;;
+      *) rest='' ;;
+    esac
+    [ -n "$dir" ] || continue
+    if [ -f "$dir/$wanted/provider.conf" ]; then
+      dir="$dir/$wanted"
+      break
+    fi
+    dir=''
+  done
+  [ -n "$dir" ] || die "unknown provider '$wanted': no $wanted/provider.conf in $PROVIDERS_DIR; run '$PROG --list-providers'"
+
+  # A provider definition is shell and is sourced, so only point
+  # MICROPIBOX_PROVIDERS_DIR at directories you trust.
+  unset PROVIDER_LABEL PROVIDER_AUTH_ID PROVIDER_BASE_URL PROVIDER_SECRET_NAME \
+    PROVIDER_GATEWAY_HOST PROVIDER_KEY_SERVICE PROVIDER_KEY_ENV PROVIDER_KEY_LABEL \
+    PROVIDER_KEY_PREFIX PROVIDER_CHECK_URL
+  PROVIDER_NAME=$wanted
+  PROVIDER_DIR=$dir
+  # shellcheck source=/dev/null
+  . "$dir/provider.conf" || die "could not load $dir/provider.conf"
+
+  PROVIDER_LABEL=${PROVIDER_LABEL:-}
+  PROVIDER_AUTH_ID=${PROVIDER_AUTH_ID:-}
+  PROVIDER_BASE_URL=${PROVIDER_BASE_URL:-}
+  PROVIDER_SECRET_NAME=${PROVIDER_SECRET_NAME:-}
+  PROVIDER_GATEWAY_HOST=${PROVIDER_GATEWAY_HOST:-}
+  PROVIDER_CHECK_URL=${PROVIDER_CHECK_URL:-}
+  PROVIDER_KEY_SERVICE=${PROVIDER_KEY_SERVICE:-$PROVIDER_NAME}
+  PROVIDER_KEY_ENV=${PROVIDER_KEY_ENV:-$PROVIDER_SECRET_NAME}
+  PROVIDER_KEY_LABEL=${PROVIDER_KEY_LABEL:-"$PROVIDER_LABEL API key"}
+  PROVIDER_KEY_PREFIX=${PROVIDER_KEY_PREFIX:-sk-}
+
+  local var value
+  for var in PROVIDER_LABEL PROVIDER_AUTH_ID PROVIDER_SECRET_NAME PROVIDER_GATEWAY_HOST; do
+    value=${!var}
+    [ -n "$value" ] || provider_error "$var is not set"
+  done
+  if [ -z "$PROVIDER_CHECK_URL" ]; then
+    [ -n "$PROVIDER_BASE_URL" ] || provider_error "neither PROVIDER_CHECK_URL nor PROVIDER_BASE_URL is set"
+    PROVIDER_CHECK_URL="${PROVIDER_BASE_URL%/}/models"
+  fi
+
+  case $PROVIDER_AUTH_ID in
+    *[!A-Za-z0-9._-]*) provider_error "PROVIDER_AUTH_ID '$PROVIDER_AUTH_ID' may only use letters, digits, '.', '_' and '-'" ;;
+  esac
+  case $PROVIDER_SECRET_NAME in
+    [A-Z_]*) ;;
+    *) provider_error "PROVIDER_SECRET_NAME '$PROVIDER_SECRET_NAME' must start with a letter or '_'" ;;
+  esac
+  case $PROVIDER_SECRET_NAME in
+    *[!A-Z0-9_]*) provider_error "PROVIDER_SECRET_NAME '$PROVIDER_SECRET_NAME' may only use uppercase letters, digits and '_'" ;;
+  esac
+  case $PROVIDER_KEY_ENV in
+    [A-Z_]*) ;;
+    *) provider_error "PROVIDER_KEY_ENV '$PROVIDER_KEY_ENV' must start with a letter or '_'" ;;
+  esac
+  case $PROVIDER_KEY_ENV in
+    *[!A-Z0-9_]*) provider_error "PROVIDER_KEY_ENV '$PROVIDER_KEY_ENV' may only use uppercase letters, digits and '_'" ;;
+  esac
+  case $PROVIDER_GATEWAY_HOST in
+    *[!A-Za-z0-9.-]*) provider_error "PROVIDER_GATEWAY_HOST '$PROVIDER_GATEWAY_HOST' is not a hostname" ;;
+  esac
+  case $PROVIDER_KEY_SERVICE in
+    *[!A-Za-z0-9._+-]*) provider_error "PROVIDER_KEY_SERVICE '$PROVIDER_KEY_SERVICE' may only use letters, digits, '.', '_', '+' and '-'" ;;
+  esac
+  case $PROVIDER_CHECK_URL in
+    http://* | https://*) ;;
+    *) provider_error "PROVIDER_CHECK_URL '$PROVIDER_CHECK_URL' must be an http:// or https:// URL" ;;
+  esac
+  case $PROVIDER_KEY_PREFIX in
+    '' | *[[:space:]]*) provider_error "PROVIDER_KEY_PREFIX must be non-empty and contain no whitespace" ;;
+  esac
+  no_control_chars PROVIDER_LABEL "$PROVIDER_LABEL"
+  no_control_chars PROVIDER_KEY_LABEL "$PROVIDER_KEY_LABEL"
+  no_control_chars PROVIDER_BASE_URL "$PROVIDER_BASE_URL"
+  no_control_chars PROVIDER_CHECK_URL "$PROVIDER_CHECK_URL"
+
+  [ -f "$PROVIDER_DIR/models.json" ] || provider_error "models.json is missing"
+
+  # Keyring selection: one item per provider unless the environment overrides it.
+  KEY_SERVICE=${SECRET_SERVICE:-$PROVIDER_KEY_SERVICE}
+  KEY_LABEL=${SECRET_LABEL:-$PROVIDER_KEY_LABEL}
+  KEY_ENV=$PROVIDER_KEY_ENV
+  KEY_PREFIX=$PROVIDER_KEY_PREFIX
+  KEY_CHECK_URL=${KEY_CHECK_URL:-$PROVIDER_CHECK_URL}
+  if [ "$PROVIDER_NAME" = "$DEFAULT_PROVIDER" ]; then
+    PROVIDER_FLAG=''
+  else
+    PROVIDER_FLAG=" --provider $PROVIDER_NAME"
+  fi
+}
+
+list_providers() {
+  local rest=$PROVIDERS_DIR dir name conf seen=' ' found=0
+  while [ -n "$rest" ]; do
+    dir=${rest%%:*}
+    case $rest in
+      *:*) rest=${rest#*:} ;;
+      *) rest='' ;;
+    esac
+    [ -n "$dir" ] || continue
+    [ -d "$dir" ] || continue
+    for conf in "$dir"/*/provider.conf; do
+      [ -f "$conf" ] || continue
+      name=${conf%/provider.conf}
+      name=${name##*/}
+      case $seen in
+        *" $name "*) continue ;;
+      esac
+      seen="$seen$name "
+      found=1
+      (
+        PROVIDER_NAME=$name
+        # shellcheck source=/dev/null
+        . "$conf" >/dev/null 2>&1 || exit 0
+        default=''
+        [ "$name" = "$DEFAULT_PROVIDER" ] && default=' (default)'
+        printf '%s%s\n' "$name" "$default"
+        printf '  label:   %s\n' "${PROVIDER_LABEL:-?}"
+        printf '  baseUrl: %s\n' "${PROVIDER_BASE_URL:-?}"
+        printf '  key:     keyring service %s, environment %s\n' \
+          "${PROVIDER_KEY_SERVICE:-$name}" "${PROVIDER_KEY_ENV:-${PROVIDER_SECRET_NAME:-?}}"
+      )
+    done
+  done
+  [ "$found" -eq 1 ] || die "no providers found in $PROVIDERS_DIR"
 }
 
 store_key() {
@@ -74,7 +240,7 @@ store_key() {
   [ -t 0 ] || die "--store-key needs an interactive terminal"
 
   local key confirm
-  printf 'inference.coop API key (input hidden): ' >&2
+  printf '%s (input hidden): ' "$KEY_LABEL" >&2
   read -rs key || die "could not read the key"
   printf '\nconfirm by pasting it again: ' >&2
   read -rs confirm || die "could not read the confirmation"
@@ -84,25 +250,25 @@ store_key() {
   [ "$key" = "$confirm" ] || die "the two inputs differ; nothing stored"
   unset confirm
 
-  printf '%s' "$key" | secret-tool store --label="$SECRET_LABEL" service "$SECRET_SERVICE" \
+  printf '%s' "$key" | secret-tool store --label="$KEY_LABEL" service "$KEY_SERVICE" \
     || die "secret-tool store failed (is a Secret Service daemon such as gnome-keyring running?)"
   unset key
 
-  log "stored the key in the keyring (service=$SECRET_SERVICE)"
+  log "stored the $PROVIDER_LABEL key in the keyring (service=$KEY_SERVICE)"
 }
 
 forget_key() {
   require_secret_tool
-  secret-tool clear service "$SECRET_SERVICE" >/dev/null 2>&1 \
-    && log "removed the stored key (service=$SECRET_SERVICE)" \
-    || log "no stored key found (service=$SECRET_SERVICE)"
+  secret-tool clear service "$KEY_SERVICE" >/dev/null 2>&1 \
+    && log "removed the stored $PROVIDER_LABEL key (service=$KEY_SERVICE)" \
+    || log "no stored $PROVIDER_LABEL key found (service=$KEY_SERVICE)"
 }
 
 # Print the stored key, or nothing (with a non-zero status) when the keyring has
 # no entry: the caller decides how to report that.
 lookup_key() {
   local key
-  key=$(secret-tool lookup service "$SECRET_SERVICE" 2>/dev/null) || return 1
+  key=$(secret-tool lookup service "$KEY_SERVICE" 2>/dev/null) || return 1
   [ -n "$key" ] || return 1
   printf '%s' "$key"
 }
@@ -132,9 +298,11 @@ key_problem() {
       printf '%s' 'the API key contains whitespace or stray quoting'
       return 0
       ;;
-    sk-*) ;;
+  esac
+  case $key in
+    "$KEY_PREFIX"*) ;;
     *)
-      printf '%s' "the API key does not start with 'sk-', which the inference.coop gateway requires"
+      printf '%s' "the API key does not start with '$KEY_PREFIX', which $PROVIDER_LABEL requires"
       return 0
       ;;
   esac
@@ -153,38 +321,36 @@ validate_key() {
   local key=$1 source=${2:-keyring} problem
   problem=$(key_problem "$key")
   [ -z "$problem" ] && return 0
-  die "$problem ($source); re-run '$PROG --forget-key' then '$PROG --store-key'"
+  die "$problem ($source); re-run '$PROG$PROVIDER_FLAG --forget-key' then '$PROG$PROVIDER_FLAG --store-key'"
 }
 
 # Resolve the API key and print it on stdout. The environment wins, but only
-# when it holds a usable key: a stale or malformed INFERENCE_COOP_API_KEY must
-# not shadow a good keyring entry (diagnostics go to stderr, so
-# "$(acquire_key)" stays clean).
+# when it holds a usable key: a stale or malformed $KEY_ENV must not shadow a
+# good keyring entry (diagnostics go to stderr, so "$(acquire_key)" stays clean).
 acquire_key() {
-  local key='' problem=''
-  if [ -n "${INFERENCE_COOP_API_KEY:-}" ]; then
-    problem=$(key_problem "$INFERENCE_COOP_API_KEY")
+  local key='' problem='' env_key=''
+  eval "env_key=\${$KEY_ENV-}"
+  if [ -n "$env_key" ]; then
+    problem=$(key_problem "$env_key")
     if [ -z "$problem" ]; then
-      log "using INFERENCE_COOP_API_KEY from the environment"
-      key=$INFERENCE_COOP_API_KEY
+      log "using $KEY_ENV from the environment"
+      key=$env_key
     else
-      log "ignoring INFERENCE_COOP_API_KEY from the environment: $problem"
+      log "ignoring $KEY_ENV from the environment: $problem"
     fi
   fi
   if [ -z "$key" ]; then
     require_secret_tool
-    log "reading the key from the keyring (service=$SECRET_SERVICE)"
-    key=$(lookup_key) || die "no key found in the keyring (service=$SECRET_SERVICE); store one with '$PROG --store-key'"
-    validate_key "$key" "keyring, service=$SECRET_SERVICE"
+    log "reading the $PROVIDER_LABEL key from the keyring (service=$KEY_SERVICE)"
+    key=$(lookup_key) || die "no $PROVIDER_LABEL key found in the keyring (service=$KEY_SERVICE); store one with '$PROG$PROVIDER_FLAG --store-key'"
+    validate_key "$key" "keyring, service=$KEY_SERVICE"
   fi
   printf '%s' "$key"
 }
 
-KEY_CHECK_URL=${KEY_CHECK_URL:-https://gateway.inference.coop/v1/models}
-
-# Ask the gateway whether it accepts a key: 0 = accepted, 1 = rejected, 2 = could
-# not check (no curl, offline, unexpected status). The key is fed to curl on
-# stdin, so it never shows up in argv or the shell history.
+# Ask the provider whether it accepts a key: 0 = accepted, 1 = rejected, 2 =
+# could not check (no curl, offline, unexpected status). The key is fed to curl
+# on stdin, so it never shows up in argv or the shell history.
 verify_key() {
   command -v curl >/dev/null 2>&1 || return 2
   local code
@@ -204,10 +370,10 @@ verify_key_or_warn() {
   local rc=0
   verify_key "$1" || rc=$?
   case $rc in
-    0) log "the inference.coop gateway accepts the key" ;;
+    0) log "$PROVIDER_LABEL accepts the key ($KEY_CHECK_URL)" ;;
     1)
       log "microsandbox resolves the secret when it creates the sandbox, so a fixed key only reaches a fresh sandbox"
-      die "the inference.coop gateway rejected the key (401/403); store a working one with '$PROG --forget-key' then '$PROG --store-key', remove the existing sandbox, and launch again"
+      die "$PROVIDER_LABEL rejected the key (401/403 at $KEY_CHECK_URL); store a working one with '$PROG$PROVIDER_FLAG --forget-key' then '$PROG$PROVIDER_FLAG --store-key', remove the existing sandbox, and launch again"
       ;;
     *)
       log "warning: could not check the key against $KEY_CHECK_URL (offline?); continuing (--skip-key-check silences this)"
@@ -247,22 +413,59 @@ render() {
     -e "s|@@GUEST_WORKDIR@@|$(esc "$GUEST_WORKDIR")|g" \
     -e "s|@@PROJECT_ID@@|$(esc "$project_id")|g" \
     -e "s|@@CREATED_AT@@|$(esc "$created_at")|g" \
+    -e "s|@@PROVIDER_NAME@@|$(esc "$PROVIDER_NAME")|g" \
+    -e "s|@@PROVIDER_LABEL@@|$(esc "$PROVIDER_LABEL")|g" \
+    -e "s|@@PROVIDER_AUTH_ID@@|$(esc "$PROVIDER_AUTH_ID")|g" \
+    -e "s|@@SECRET_NAME@@|$(esc "$PROVIDER_SECRET_NAME")|g" \
+    -e "s|@@GATEWAY_HOST@@|$(esc "$PROVIDER_GATEWAY_HOST")|g" \
     "$src" >"$dst"
 }
 
+# Write the provider-specific guest config into $1 (the state dir): pi's model
+# list, pi's credential placeholder, and the guest-side copy of the metadata the
+# boot-time credential check needs.
+render_provider_config() {
+  local dir=$1
+  cp "$PROVIDER_DIR/models.json" "$dir/config/models.json"
+
+  {
+    printf '{\n'
+    printf '  "%s": {\n' "$PROVIDER_AUTH_ID"
+    printf '    "type": "api_key",\n'
+    # $$ escapes pi's own $NAME interpolation, so pi sends the placeholder and
+    # microsandbox substitutes the real key into the Authorization header.
+    printf '    "key": "$$MSB_%s"\n' "$PROVIDER_SECRET_NAME"
+    printf '  }\n'
+    printf '}\n'
+  } >"$dir/config/auth.json"
+
+  {
+    printf '# Rendered by micropibox for provider %s; do not edit.\n' "$PROVIDER_NAME"
+    printf 'PROVIDER_NAME=%q\n' "$PROVIDER_NAME"
+    printf 'PROVIDER_LABEL=%q\n' "$PROVIDER_LABEL"
+    printf 'PROVIDER_SECRET_NAME=%q\n' "$PROVIDER_SECRET_NAME"
+    printf 'PROVIDER_CHECK_URL=%q\n' "$KEY_CHECK_URL"
+  } >"$dir/config/provider.env"
+}
+
 main() {
-  local name='' workdir='' dry_run=0 explicit_name=0 check_key=0 skip_check=0
+  local name='' workdir='' provider='' dry_run=0 explicit_name=0 check_key=0 skip_check=0
+  local store=0 forget=0 list=0
   local passthrough=()
 
   while [ $# -gt 0 ]; do
     case $1 in
       --store-key)
-        store_key
-        exit 0
+        store=1
+        shift
         ;;
       --forget-key)
-        forget_key
-        exit 0
+        forget=1
+        shift
+        ;;
+      --list-providers)
+        list=1
+        shift
         ;;
       -h | --help)
         usage
@@ -286,6 +489,15 @@ main() {
         ;;
       --workdir=*)
         workdir=${1#*=}
+        shift
+        ;;
+      -p | --provider)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        provider=$2
+        shift 2
+        ;;
+      --provider=*)
+        provider=${1#*=}
         shift
         ;;
       --dry-run)
@@ -316,13 +528,30 @@ main() {
     esac
   done
 
+  if [ "$list" -eq 1 ]; then
+    list_providers
+    exit 0
+  fi
+
+  load_provider "${provider:-${MICROPIBOX_PROVIDER:-$DEFAULT_PROVIDER}}"
+
+  if [ "$forget" -eq 1 ]; then
+    forget_key
+  fi
+  if [ "$store" -eq 1 ]; then
+    store_key
+  fi
+  if [ "$forget" -eq 1 ] || [ "$store" -eq 1 ]; then
+    exit 0
+  fi
+
   if [ "$check_key" -eq 1 ]; then
     local checked rc=0
     checked=$(acquire_key)
     verify_key "$checked" || rc=$?
     case $rc in
-      0) log "the inference.coop gateway accepts the key" ;;
-      1) die "the inference.coop gateway rejected the key (401/403); store a working one with '$PROG --forget-key' then '$PROG --store-key'" ;;
+      0) log "$PROVIDER_LABEL accepts the key ($KEY_CHECK_URL)" ;;
+      1) die "$PROVIDER_LABEL rejected the key (401/403 at $KEY_CHECK_URL); store a working one with '$PROG$PROVIDER_FLAG --forget-key' then '$PROG$PROVIDER_FLAG --store-key'" ;;
       *) die "could not check the key against $KEY_CHECK_URL (curl missing or the network failed)" ;;
     esac
     exit 0
@@ -361,18 +590,18 @@ main() {
 
   mkdir -p "$state_dir/config" "$state_dir/scripts"
 
-  local project_id created_at
+  local project_id created_at rendered_provider=''
   [ -s "$state_dir/.project-id" ] || new_uuid >"$state_dir/.project-id"
   project_id=$(cat "$state_dir/.project-id")
   [ -s "$state_dir/.created-at" ] || date -u +%Y-%m-%dT%H:%M:%S.000Z >"$state_dir/.created-at"
   created_at=$(cat "$state_dir/.created-at")
+  [ -s "$state_dir/.provider" ] && rendered_provider=$(cat "$state_dir/.provider")
 
   render "$REPO_ROOT/Sandboxfile.in" "$state_dir/Sandboxfile"
   render "$REPO_ROOT/guest/config/projects.json.in" "$state_dir/config/projects.json"
+  render_provider_config "$state_dir"
 
-  cp "$REPO_ROOT/guest/config/auth.json" \
-    "$REPO_ROOT/guest/config/models.json" \
-    "$REPO_ROOT/guest/config/pi-web.json" \
+  cp "$REPO_ROOT/guest/config/pi-web.json" \
     "$REPO_ROOT/guest/config/trust.json" \
     "$state_dir/config/"
   cp "$REPO_ROOT/guest/config/bashrc" "$state_dir/config/bashrc"
@@ -385,11 +614,17 @@ main() {
 
   printf '%s\n' "$workdir" >"$state_dir/.workdir"
   printf '%s\n' "$name" >"$state_dir/.name"
+  printf '%s\n' "$PROVIDER_NAME" >"$state_dir/.provider"
+
+  if [ -n "$rendered_provider" ] && [ "$rendered_provider" != "$PROVIDER_NAME" ]; then
+    log "note: sandbox '$name' was last rendered for provider '$rendered_provider'; microsandbox applies a definition only when it creates the sandbox, so recreate it to actually switch to '$PROVIDER_NAME'"
+  fi
 
   if [ "$dry_run" -eq 1 ]; then
-    printf 'sandbox: %s\n' "$name"
-    printf 'workdir: %s -> %s\n' "$workdir" "$GUEST_WORKDIR"
-    printf 'state:   %s\n' "$state_dir"
+    printf 'sandbox:  %s\n' "$name"
+    printf 'workdir:  %s -> %s\n' "$workdir" "$GUEST_WORKDIR"
+    printf 'provider: %s (%s)\n' "$PROVIDER_NAME" "$PROVIDER_LABEL"
+    printf 'state:    %s\n' "$state_dir"
     local cmd=(msb run --file "$state_dir/Sandboxfile" --name "$name")
     printf 'command:'
     printf ' %q' "${cmd[@]}"
@@ -405,19 +640,19 @@ main() {
   local key
   key=$(acquire_key)
   if [ "$skip_check" -eq 1 ]; then
-    log "skipping the gateway key check (--skip-key-check)"
+    log "skipping the provider key check (--skip-key-check)"
   else
     verify_key_or_warn "$key"
   fi
 
   # Exported in this process only, so it reaches msb (and the sandbox secrets
   # machinery) without appearing in any command line or shell history.
-  INFERENCE_COOP_API_KEY=$key
-  export INFERENCE_COOP_API_KEY
+  printf -v "$KEY_ENV" '%s' "$key"
+  export "${KEY_ENV:?}"
   unset key
 
   cd -- "$state_dir"
-  log "starting sandbox '$name' for $workdir"
+  log "starting sandbox '$name' for $workdir (provider $PROVIDER_LABEL)"
   log "PI WEB http://127.0.0.1:$PI_WEB_PORT  |  beads-ui http://127.0.0.1:$BEADS_PORT"
   exec msb run --file "$state_dir/Sandboxfile" --name "$name" ${passthrough[@]+"${passthrough[@]}"}
 }
