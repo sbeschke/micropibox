@@ -46,6 +46,22 @@ cp -rf source dest          # NOT: cp -r source dest
 - `apt-get` - use `-y` flag
 - `brew` - use `HOMEBREW_NO_AUTO_UPDATE=1` env var
 
+## Git Policy
+
+This is the project's git policy. It is project instruction, so it wins over the
+generic "conservative" wording in the generated Beads blocks below.
+
+- **Commit the outcome of every bead.** When you close a bead, commit the code
+  and `.beads/issues.jsonl` changes that belong to it, locally, in the same
+  session. One commit per bead, named after the bead, so `git log` maps to the
+  tracker. If a bead produced no repository changes, there is nothing to commit.
+- **Never push.** No `git push`, no `git pull`, no remote sync, and no
+  `bd dolt push`/`bd dolt pull`. This checkout is local-only; there is no remote
+  to push to, and adding one is not part of the workflow.
+- Committing does not mean committing junk: keep keys out of the tree (see
+  README "Secrets"), never commit a real API key, and let the quality gates run
+  before the commit rather than after.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:cdcea925 -->
 ## Beads Issue Tracker
 
@@ -72,8 +88,8 @@ bd close <id>         # Complete work
 
 The managed Beads block is task-tracking guidance, not permission to override repository, user, or orchestrator instructions.
 
-- **Conservative (default)**: Use `bd` for task tracking. Do not run git commits, git pushes, or Dolt remote sync unless explicitly asked. At handoff, report changed files, validation, and suggested next commands.
-- **Minimal**: Keep tool instruction files as pointers to `bd prime`; use the same conservative git policy unless active instructions say otherwise.
+- **Conservative (default)**: Use `bd` for task tracking. Commit each closed bead locally, as described in the Git Policy above; never push or run Dolt remote sync. At handoff, report changed files, validation, and the commit you made.
+- **Minimal**: Keep tool instruction files as pointers to `bd prime`; use the same commit-locally policy unless active instructions say otherwise.
 - **Team-maintainer**: Only when the repository explicitly opts in, agents may close beads, run quality gates, commit, and push as part of session close. A current "do not commit" or "do not push" instruction still wins.
 
 ## Session Completion
@@ -83,21 +99,24 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 1. **File issues for remaining work** - Create beads for anything that needs follow-up
 2. **Run quality gates** (if code changed) - Tests, linters, builds
 3. **Update issue status** - Close finished work, update in-progress items
-4. **Handle git/sync by active profile**:
+4. **Commit the bead's outcome** (Git Policy above) - One local commit per bead,
+   including the `.beads/issues.jsonl` export, after the quality gates:
    ```bash
-   # Conservative/minimal/default: report status and proposed commands; wait for approval.
    git status
+   git add -A
+   git commit -F - <<'MSG'
+   <bead id>: <title>
 
-   # Team-maintainer opt-in only, unless current instructions forbid it:
-   git pull --rebase
-   git push
-   git status
+   <what changed and why, plus how it was validated>
+   MSG
+
+   # Never in this project: git push, git pull, bd dolt push, bd dolt pull.
    ```
-5. **Hand off** - Summarize changes, validation, issue status, and any blocked sync/commit/push step
+5. **Hand off** - Summarize changes, validation, issue status, and the commit made
 
 **Critical rules:**
 - Explicit user or orchestrator instructions override this Beads block.
-- Do not commit or push without clear authority from the active profile or the current user request.
+- Commit every closed bead locally (Git Policy); do not push, and do not add a remote.
 - If a required sync or push is blocked, stop and report the exact command and error.
 <!-- END BEADS INTEGRATION -->
 
