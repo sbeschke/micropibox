@@ -1,0 +1,73 @@
+name: tests
+
+# Every branch push runs the offline smoke suite. pull_request is added for fork
+# PRs, which never produce a push event here; same-repo PRs are filtered out in
+# the job condition below so they do not run twice.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A force-push to the same ref cancels the run it superseded instead of queueing
+# a stale one.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    if: >-
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # node is needed for the inference.coop model checks; the runner ships one,
+      # but pin the major so the suite does not change under us.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # script(1) comes from util-linux. It is present on the runner; install it
+      # anyway so the pty checks can never silently skip.
+      - name: install util-linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends util-linux
+
+      - name: tools the suite needs
+        run: |
+          for tool in bash node script; do
+            command -v "$tool" >/dev/null || { echo "::error::missing $tool"; exit 1; }
+          done
+
+      # bin/micropibox has a bash shebang, so bash -n; guest/scripts are sh.
+      - name: syntax checks
+        run: |
+          bash -n bin/micropibox
+          bash -n install.sh
+          bash -n tests/*.sh
+          for script in guest/scripts/*.sh; do sh -n "$script"; done
+          for tool in tools/*.mjs; do node --check "$tool"; done
+
+      # The suite exits non-zero on any FAIL, so a plain run is the gate. Output
+      # is printed as-is; it mixes ok/skip/FAIL lines.
+      - name: bash tests/providers.sh
+        run: |
+          set -o pipefail
+          bash tests/providers.sh 2>&1 | tee "$RUNNER_TEMP/providers.log"
+
+      # A skip means a tool went missing and coverage silently shrank.
+      - name: no skipped checks
+        if: success()
+        run: |
+          LOG=$RUNNER_TEMP/providers.log
+          if grep -q '^skip ' "$LOG"; then
+            grep '^skip ' "$LOG"
+            echo "::error::checks were skipped; the suite's tools must all be present"
+            exit 1
+          fi

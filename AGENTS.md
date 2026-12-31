@@ -62,6 +62,22 @@ generic "conservative" wording in the generated Beads blocks below.
   README "Secrets"), never commit a real API key, and let the quality gates run
   before the commit rather than after.
 
+## Quality Gates
+
+Run the same gate locally that CI runs on every branch push
+(`.github/workflows/tests.yml`):
+
+```bash
+bash tests/providers.sh
+```
+
+It is the only test entry point, runs offline in a throwaway `MICROPIBOX_HOME`,
+and needs `node` and `script(1)` (util-linux) for full coverage — it skips the
+`inference.coop` model checks and the first-launch chooser checks without them,
+while CI fails on any skip. Syntax checks are cheap and part of CI too:
+`bash -n bin/micropibox install.sh tests/*.sh`, `sh -n guest/scripts/*.sh`, and
+`node --check tools/*.mjs`.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:cdcea925 -->
 ## Beads Issue Tracker
 
