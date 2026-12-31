@@ -10,8 +10,8 @@ export PI_WEB_PI_PACKAGE_DIR="${PI_WEB_PI_PACKAGE_DIR:-/usr/local/lib/node_modul
 DATA_DIR="${HOME}/.pi-web"
 CONFIG_DIR="${HOME}/.config/pi-web"
 LOG_DIR="$DATA_DIR/logs"
-PI_WEB_PORT=8504
-BEADS_PORT=3000
+PI_WEB_PORT=@@PI_WEB_PORT@@
+BEADS_PORT=@@BEADS_PORT@@
 mkdir -p "$LOG_DIR" "$CONFIG_DIR"
 
 # Serialize concurrent callers (boot shell + manual invocations).

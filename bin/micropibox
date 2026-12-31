@@ -30,8 +30,13 @@ ACTIVE_DEFAULT=$DEFAULT_PROVIDER
 # always searched last, so a registered name can never shadow a bundled preset.
 PROVIDERS_DIR="${MICROPIBOX_PROVIDERS_DIR:-$REPO_ROOT/guest/providers}:$REGISTERED_PROVIDERS_DIR"
 GUEST_WORKDIR=/workspace
-BEADS_PORT=3000
-PI_WEB_PORT=8504
+# Host ports (and the same numbers inside the guest) start here and are
+# allocated per sandbox, so several sandboxes can run side by side. The
+# assignment is remembered in the sandbox's state directory.
+DEFAULT_BEADS_PORT=3000
+DEFAULT_PI_WEB_PORT=8504
+BEADS_PORT=$DEFAULT_BEADS_PORT
+PI_WEB_PORT=$DEFAULT_PI_WEB_PORT
 
 log() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 die() {
@@ -77,6 +82,10 @@ Environment:
   MICROPIBOX_HOME        per-sandbox state root (default: \$XDG_STATE_HOME/micropibox,
                          normally ~/.local/state/micropibox); custom providers are
                          registered below it
+  MICROPIBOX_PI_WEB_PORT, MICROPIBOX_BEADS_PORT
+                         starting host port for a sandbox's first allocation
+                         (default: 8504 and 3000); each sandbox keeps the ports
+                         it was given, and later sandboxes get the next free pair
   MICROPIBOX_PROVIDER    provider to use when --provider is not given (wins over
                          the remembered one)
   MICROPIBOX_PROVIDERS_DIR
@@ -875,6 +884,100 @@ path_hash() {
 # Escape a string for a sed replacement that uses '|' as the delimiter.
 esc() { printf '%s' "$1" | sed -e 's/[\\|&]/\\&/g'; }
 
+# --- host ports ------------------------------------------------------------
+# Every sandbox publishes its services on host ports of its own: the guest
+# listens on the same number the host forwards to, and the assignment is stored
+# in the sandbox's state directory so a restart lands on the same URLs.
+
+valid_port() {
+  case $1 in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# True if something already listens on 127.0.0.1:$1. A refused connection means
+# the port is free. Only used to pick ports for a sandbox that has none yet, so
+# a false "in use" costs one candidate, not correctness.
+port_in_use() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# Persisted assignment: PI_WEB_PORT=<n>, BEADS_PORT=<n> (see allocate_ports).
+read_ports_file() {
+  local file=$1 pi beads
+  [ -r "$file" ] || return 1
+  pi=$(sed -n 's/^PI_WEB_PORT=\([0-9][0-9]*\)$/\1/p' "$file" | head -n 1)
+  beads=$(sed -n 's/^BEADS_PORT=\([0-9][0-9]*\)$/\1/p' "$file" | head -n 1)
+  valid_port "$pi" && valid_port "$beads" || return 1
+  [ "$pi" != "$beads" ] || return 1
+  PI_WEB_PORT=$pi
+  BEADS_PORT=$beads
+}
+
+# Older sandboxes were rendered with fixed ports and have no .ports file. Their
+# rendered Sandboxfile is what microsandbox actually published, so adopt it
+# instead of moving an existing sandbox to new URLs. Template order is
+# beads-ui, then PI WEB.
+read_ports_from_sandboxfile() {
+  local file=$1 ports beads pi
+  [ -r "$file" ] || return 1
+  ports=$(sed -n 's/^  - "127\.0\.0\.1:\([0-9][0-9]*\):[0-9][0-9]*"$/\1/p' "$file")
+  beads=$(printf '%s\n' "$ports" | sed -n 1p)
+  pi=$(printf '%s\n' "$ports" | sed -n 2p)
+  valid_port "$pi" && valid_port "$beads" || return 1
+  [ "$pi" != "$beads" ] || return 1
+  PI_WEB_PORT=$pi
+  BEADS_PORT=$beads
+}
+
+# Resolve the host ports of sandbox state directory $1 and persist them.
+# Order: the assignment it already has, then the one its rendered Sandboxfile
+# shows, then the first free pair from the base ports that no other sandbox has
+# reserved.
+allocate_ports() {
+  local dir=$1 file base_pi base_beads reserved=' ' other f i pi beads
+  file=$dir/.ports
+  if read_ports_file "$file"; then
+    return 0
+  fi
+  if read_ports_from_sandboxfile "$dir/Sandboxfile"; then
+    printf 'PI_WEB_PORT=%s\nBEADS_PORT=%s\n' "$PI_WEB_PORT" "$BEADS_PORT" >"$file"
+    return 0
+  fi
+
+  base_pi=${MICROPIBOX_PI_WEB_PORT:-$DEFAULT_PI_WEB_PORT}
+  base_beads=${MICROPIBOX_BEADS_PORT:-$DEFAULT_BEADS_PORT}
+  valid_port "$base_pi" || die "invalid MICROPIBOX_PI_WEB_PORT '$base_pi': use 1-65535"
+  valid_port "$base_beads" || die "invalid MICROPIBOX_BEADS_PORT '$base_beads': use 1-65535"
+
+  # Ports another sandbox already owns stay with it, even while it is stopped.
+  for other in "$STATE_ROOT"/*/.ports; do
+    [ -f "$other" ] || continue
+    [ "$other" = "$file" ] && continue
+    for f in PI_WEB_PORT BEADS_PORT; do
+      i=$(sed -n "s/^$f=\([0-9][0-9]*\)$/\1/p" "$other" | head -n 1)
+      [ -n "$i" ] && reserved="$reserved$i "
+    done
+  done
+
+  for ((i = 0; i < 200; i++)); do
+    pi=$((base_pi + i))
+    beads=$((base_beads + i))
+    [ "$pi" -le 65535 ] && [ "$beads" -le 65535 ] || break
+    case $reserved in
+      *" $pi "* | *" $beads "*) continue ;;
+    esac
+    port_in_use "$pi" && continue
+    port_in_use "$beads" && continue
+    PI_WEB_PORT=$pi
+    BEADS_PORT=$beads
+    printf 'PI_WEB_PORT=%s\nBEADS_PORT=%s\n' "$pi" "$beads" >"$file"
+    return 0
+  done
+  die "no free host port pair for sandbox '$name' starting at $base_pi/$base_beads"
+}
+
 # Render @@TOKEN@@ placeholders in $1 into $2, then splice the generated secrets
 # block ($3) in at the @@SECRETS_BLOCK@@ marker: the block differs per provider
 # kind, so it is generated rather than templated.
@@ -890,6 +993,8 @@ render() {
     -e "s|@@PROVIDER_AUTH_ID@@|$(esc "$PROVIDER_AUTH_ID")|g" \
     -e "s|@@SECRET_NAME@@|$(esc "$PROVIDER_SECRET_NAME")|g" \
     -e "s|@@GATEWAY_HOST@@|$(esc "$PROVIDER_GATEWAY_HOST")|g" \
+    -e "s|@@PI_WEB_PORT@@|$(esc "$PI_WEB_PORT")|g" \
+    -e "s|@@BEADS_PORT@@|$(esc "$BEADS_PORT")|g" \
     "$src" \
     | awk -v block="$block" '
         $0 == "@@SECRETS_BLOCK@@" {
@@ -1160,6 +1265,17 @@ main() {
   fi
 
   mkdir -p "$state_dir/config" "$state_dir/scripts"
+  # Two first launches at the same time must not pick the same pair. The lock is
+  # only held while choosing ports, not for the sandbox's lifetime.
+  if command -v flock >/dev/null 2>&1; then
+    exec 8>"$STATE_ROOT/.ports.lock"
+    flock 8
+    allocate_ports "$state_dir"
+    flock -u 8
+    exec 8>&-
+  else
+    allocate_ports "$state_dir"
+  fi
 
   local project_id created_at rendered_provider=''
   [ -s "$state_dir/.project-id" ] || new_uuid >"$state_dir/.project-id"
@@ -1172,15 +1288,15 @@ main() {
   render "$REPO_ROOT/Sandboxfile.in" "$state_dir/Sandboxfile" "$state_dir/config/secrets.yaml"
   rm -f "$state_dir/config/secrets.yaml"
   render "$REPO_ROOT/guest/config/projects.json.in" "$state_dir/config/projects.json" /dev/null
+  render "$REPO_ROOT/guest/config/pi-web.json" "$state_dir/config/pi-web.json" /dev/null
   render_provider_config "$state_dir"
 
-  cp "$REPO_ROOT/guest/config/pi-web.json" \
-    "$REPO_ROOT/guest/config/trust.json" \
+  cp "$REPO_ROOT/guest/config/trust.json" \
     "$state_dir/config/"
   cp "$REPO_ROOT/guest/config/bashrc" "$state_dir/config/bashrc"
+  render "$REPO_ROOT/guest/scripts/boot.sh" "$state_dir/scripts/boot.sh" /dev/null
+  render "$REPO_ROOT/guest/scripts/start-manual.sh" "$state_dir/scripts/start-manual.sh" /dev/null
   cp "$REPO_ROOT/guest/scripts/bootstrap.sh" \
-    "$REPO_ROOT/guest/scripts/boot.sh" \
-    "$REPO_ROOT/guest/scripts/start-manual.sh" \
     "$REPO_ROOT/guest/scripts/stop-manual.sh" \
     "$state_dir/scripts/"
   chmod 0755 "$state_dir/scripts/"*.sh
@@ -1198,6 +1314,7 @@ main() {
     printf 'workdir:  %s -> %s\n' "$workdir" "$GUEST_WORKDIR"
     printf 'provider: %s (%s, %s)\n' "$PROVIDER_NAME" "$PROVIDER_LABEL" "$PROVIDER_AUTH_KIND"
     printf 'state:    %s\n' "$state_dir"
+    printf 'ports:    PI WEB %s, beads-ui %s (host and guest)\n' "$PI_WEB_PORT" "$BEADS_PORT"
     local cmd=(msb run --file "$state_dir/Sandboxfile" --name "$name")
     printf 'command:'
     printf ' %q' "${cmd[@]}"

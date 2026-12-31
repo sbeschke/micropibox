@@ -25,9 +25,11 @@ mounts:
   - bind: "@@WORKDIR@@"
     target: "@@GUEST_WORKDIR@@"
 
+# Per-sandbox host ports, rendered by bin/micropibox; the guest listens on the
+# same numbers, so several sandboxes can run side by side.
 ports:
-  - "127.0.0.1:3000:3000"
-  - "127.0.0.1:8504:8504"
+  - "127.0.0.1:@@BEADS_PORT@@:@@BEADS_PORT@@"
+  - "127.0.0.1:@@PI_WEB_PORT@@:@@PI_WEB_PORT@@"
 
 network: public
 

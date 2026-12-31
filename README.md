@@ -6,12 +6,14 @@ ready-to-use **pi** workbench for any project directory: **PI WEB** and
 
 Point it at a project, get:
 
-| service  | URL                      | what it is                     |
+| service  | default URL              | what it is                     |
 | -------- | ------------------------ | ------------------------------ |
 | PI WEB   | http://127.0.0.1:8504    | pi in the browser, session daemon |
 | beads-ui | http://127.0.0.1:3000    | beads issue tracker UI         |
 
-The project directory is mounted read-write at `/workspace` inside the guest.
+Every sandbox gets its own host port pair starting there, so several projects can
+run side by side; the boot summary prints the pair that sandbox was given. The
+project directory is mounted read-write at `/workspace` inside the guest.
 
 ## Requirements (host)
 
@@ -90,6 +92,20 @@ Override either:
 micropibox --name web-prod --workdir ~/src/web
 micropibox -n api -w ~/src/api-service
 ```
+
+### Ports
+
+The first sandbox on a host gets the first free pair starting at 3000
+(beads-ui) and 8504 (PI WEB); each later sandbox gets the next free pair, and
+ports another sandbox already owns stay reserved even while it is stopped. The
+assignment is written to the sandbox's state directory
+(`~/.local/state/micropibox/<name>/.ports`), so restarting a sandbox keeps its
+URLs. Host and guest use the same port numbers; `--dry-run` prints the pair.
+
+To start from different numbers (e.g. a firewall range), set
+`MICROPIBOX_BEADS_PORT` and `MICROPIBOX_PI_WEB_PORT` before the sandbox's first
+launch. A sandbox created by an older micropibox adopts the ports in its already
+rendered definition, so upgrading does not move existing URLs.
 
 Other options:
 
@@ -340,7 +356,8 @@ after the summary is written to the log only. `boot.sh` honours
 run it themselves, e.g. `MICROPIBOX_QUIET=1 /root/.pi-web/boot.sh`.
 
 - Sandbox state: `~/.local/state/micropibox/<name>/` (`MICROPIBOX_HOME`
-  overrides the root). Providers registered with `--register-provider` live in
+  overrides the root), including its `.ports` assignment. Providers registered
+  with `--register-provider` live in
   `~/.local/state/micropibox/providers/<name>/`; `~/.local/state/micropibox/provider`
   holds the provider a plain launch uses (delete it to fall back to
   `inference-coop`).
@@ -426,7 +443,9 @@ summary, so a 401 in pi is reported as *which* half broke:
 
 ## Known limits
 
-- Host ports are fixed (3000, 8504), so run one sandbox at a time per host.
+- Ports are remembered per sandbox. If another program takes a sandbox's port
+  while it is stopped, starting that sandbox again fails until the port is free
+  or the sandbox is recreated with different ports.
 - One provider per sandbox; switching providers means recreating the sandbox.
 - Providers pi authenticates with more than one host value (Azure, Bedrock,
   Vertex, Cloudflare, TypeSafe, Google AI Ultra) are listed but not configurable

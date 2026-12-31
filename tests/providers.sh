@@ -89,6 +89,73 @@ else
 fi
 if [ -z "$(cat "$TMP/err")" ]; then ok 'no warning on first render'; else nope 'no warning on first render' "$(cat "$TMP/err")"; fi
 
+# --- per-sandbox host ports ----------------------------------------------
+# Two sandboxes on one host must not fight over 3000/8504, and a sandbox must
+# keep the ports it was given across restarts (the URLs in its summary stay
+# valid). Nothing here assumes a particular pair: the test machine may already
+# use the defaults.
+ports_file=$state/.ports
+pi_port=$(sed -n 's/^PI_WEB_PORT=//p' "$ports_file")
+beads_port=$(sed -n 's/^BEADS_PORT=//p' "$ports_file")
+case $pi_port:$beads_port in
+  [0-9]*:[0-9]*) ok 'a sandbox gets a host port pair' ;;
+  *) nope 'a sandbox gets a host port pair' "$(cat "$ports_file")" ;;
+esac
+expect_match 'sandboxfile publishes the assigned beads-ui port' \
+  "^  - \"127\\.0\\.0\\.1:$beads_port:$beads_port\"\$" "$state/Sandboxfile"
+expect_match 'sandboxfile publishes the assigned PI WEB port' \
+  "^  - \"127\\.0\\.0\\.1:$pi_port:$pi_port\"\$" "$state/Sandboxfile"
+expect_contains 'rendered pi-web config uses the assigned port' \
+  "\"port\": $pi_port," "$state/config/pi-web.json"
+expect_contains 'rendered start-manual.sh uses the assigned ports' \
+  "PI_WEB_PORT=$pi_port" "$state/scripts/start-manual.sh"
+expect_contains 'rendered start-manual.sh uses the assigned beads port' \
+  "BEADS_PORT=$beads_port" "$state/scripts/start-manual.sh"
+expect_contains 'rendered boot.sh summary uses the assigned ports' \
+  "PI_WEB_PORT=$pi_port" "$state/scripts/boot.sh"
+if grep -rq '@@[A-Z_]*PORT@@' "$state"; then
+  nope 'no unrendered port placeholder is left'
+else
+  ok 'no unrendered port placeholder is left'
+fi
+
+"$PROG" --dry-run --workdir "$PROJECT" >"$TMP/dry-ports" 2>&1
+expect_contains '--dry-run prints the assigned ports' \
+  "PI WEB $pi_port, beads-ui $beads_port" "$TMP/dry-ports"
+
+cp -f "$ports_file" "$TMP/ports.before"
+render
+if cmp -s "$TMP/ports.before" "$ports_file"; then
+  ok 'a restart keeps the sandbox ports'
+else
+  nope 'a restart keeps the sandbox ports' "$(cat "$ports_file")"
+fi
+
+# A second project must get its own pair, even while the first is stopped.
+PROJECT_TWO=$TMP/project-two
+mkdir -p "$PROJECT_TWO"
+"$PROG" --dry-run --workdir "$PROJECT_TWO" >/dev/null 2>"$TMP/err"
+ports_two=$MICROPIBOX_HOME/project-two/.ports
+pi_port_two=$(sed -n 's/^PI_WEB_PORT=//p' "$ports_two")
+beads_port_two=$(sed -n 's/^BEADS_PORT=//p' "$ports_two")
+if [ -n "$pi_port_two" ] && [ "$pi_port_two" != "$pi_port" ] && [ "$beads_port_two" != "$beads_port" ]; then
+  ok 'a second sandbox gets a different port pair'
+else
+  nope 'a second sandbox gets a different port pair' \
+    "first $pi_port/$beads_port, second $pi_port_two/$beads_port_two"
+fi
+if [ "$(sed -n 's/^PI_WEB_PORT=//p' "$ports_file")" = "$pi_port" ]; then
+  ok 'allocating for a second sandbox leaves the first one alone'
+else
+  nope 'allocating for a second sandbox leaves the first one alone'
+fi
+
+# A base port that is not a port number is a user error, not a silent default.
+PROJECT_THREE=$TMP/project-three
+mkdir -p "$PROJECT_THREE"
+expect_fail 'an invalid port base is rejected' 'invalid MICROPIBOX_PI_WEB_PORT' \
+  env MICROPIBOX_PI_WEB_PORT=0 "$PROG" --dry-run --workdir "$PROJECT_THREE"
+
 # --- inference.coop model list --------------------------------------------
 # The list is hand-written from https://docs.inference.coop/guides/models/ because
 # GET /v1/models carries ids only; tools/check-inference-coop-models.mjs is what

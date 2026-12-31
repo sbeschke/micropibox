@@ -10,8 +10,8 @@ HOME="${HOME:-/root}"
 export HOME
 DATA_DIR="$HOME/.pi-web"
 LOG_DIR="$DATA_DIR/logs"
-PI_WEB_PORT=8504
-BEADS_PORT=3000
+PI_WEB_PORT=@@PI_WEB_PORT@@
+BEADS_PORT=@@BEADS_PORT@@
 
 # Provider metadata rendered by micropibox at sandbox creation. The defaults
 # match the inference.coop provider, so a guest without the file (an older
