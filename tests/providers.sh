@@ -89,6 +89,54 @@ else
 fi
 if [ -z "$(cat "$TMP/err")" ]; then ok 'no warning on first render'; else nope 'no warning on first render' "$(cat "$TMP/err")"; fi
 
+# --- inference.coop model list --------------------------------------------
+# The list is hand-written from https://docs.inference.coop/guides/models/ because
+# GET /v1/models carries ids only; tools/check-inference-coop-models.mjs is what
+# catches a rotation. Its fixture is a saved /v1/models body, so this stays
+# offline.
+MODELS=$REPO_ROOT/guest/providers/inference-coop/models.json
+if command -v node >/dev/null 2>&1; then
+  out=$(node "$REPO_ROOT/tools/check-inference-coop-models.mjs" \
+    --from "$REPO_ROOT/tools/fixtures/inference-coop-models.json" 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ]; then ok 'the pinned model list matches the recorded gateway list'
+  else nope 'the pinned model list matches the recorded gateway list' "exit $rc: $out"; fi
+
+  # The documented chat models must all be pinned; a model the co-op retires is
+  # caught by the check above, not by this list.
+  for id in \
+    greenpt/deepseek-v4.1-flash tinfoil/deepseek-v4-1-flash tinfoil/glm-5.3 \
+    tinfoil/inkling-2-small tinfoil/gpt-oss-120b greenpt/glm-5.3-flash \
+    greenpt/glm-5.3 greenpt/kimi-k3.1-pro regolo/apertus-70b \
+    regolo/qwen3.5-122b regolo/gemma4-31b regolo/mistral-small-4-119b \
+    deepseek-flash-green glm-flash-green deepseek-flash-tee glm-tee; do
+    if grep -Fq "\"id\": \"$id\"" "$MODELS"; then
+      ok "models.json pins $id"
+    else
+      nope "models.json pins $id"
+    fi
+  done
+
+  # A duplicate id would silently shadow a model in pi.
+  cp -f "$MODELS" "$TMP/dup-models.json"
+  node -e '
+    const fs = require("node:fs");
+    const file = process.argv[1];
+    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    const models = doc.providers["inference-coop"].models;
+    models.push(models[0]);
+    fs.writeFileSync(file, JSON.stringify(doc));
+  ' "$TMP/dup-models.json"
+  if node "$REPO_ROOT/tools/check-inference-coop-models.mjs" --models "$TMP/dup-models.json" \
+    --from "$REPO_ROOT/tools/fixtures/inference-coop-models.json" >/dev/null 2>&1; then
+    nope 'a duplicate model id is rejected'
+  else
+    ok 'a duplicate model id is rejected'
+  fi
+else
+  skip 'inference.coop model list checks (need node)'
+fi
+
 # --- second built-in provider ---------------------------------------------
 render --provider openrouter
 expect_contains 'switching providers on an existing sandbox warns' \

@@ -2,13 +2,144 @@
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
     "inference-coop": {
+      "name": "inference.coop",
       "baseUrl": "https://gateway.inference.coop/v1",
       "api": "openai-completions",
       "models": [
-        { "id": "deepseek-flash-green" },
-        { "id": "glm-flash-green" },
-        { "id": "deepseek-flash-tee" },
-        { "id": "glm-tee" }
+        {
+          "id": "deepseek-flash-green",
+          "name": "🌱 deepseek-flash-green (alias)",
+          "contextWindow": 1000000,
+          "input": ["text", "image"],
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none" },
+          "cost": { "input": 0.3811, "output": 1.5348, "cacheRead": 0.0423, "cacheWrite": 0.3811 }
+        },
+        {
+          "id": "glm-flash-green",
+          "name": "🌱 glm-flash-green (alias)",
+          "contextWindow": 1000000,
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none" },
+          "cost": { "input": 0.1164, "output": 0.4657, "cacheRead": 0.0233, "cacheWrite": 0.1164 }
+        },
+        {
+          "id": "deepseek-flash-tee",
+          "name": "🔒 deepseek-flash-tee (alias)",
+          "contextWindow": 1000000,
+          "input": ["text", "image"],
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none", "minimal": null, "medium": null, "xhigh": "xhigh", "max": "max" },
+          "cost": { "input": 0.6, "output": 1.45, "cacheRead": 0.01, "cacheWrite": 0.6 }
+        },
+        {
+          "id": "glm-tee",
+          "name": "🔒 glm-tee (alias)",
+          "contextWindow": 1000000,
+          "reasoning": true,
+          "thinkingLevelMap": { "minimal": null, "medium": null, "xhigh": null, "max": "max" },
+          "cost": { "input": 1.8, "output": 5.75, "cacheRead": 0.45, "cacheWrite": 1.8 }
+        },
+        {
+          "id": "greenpt/deepseek-v4.1-flash",
+          "name": "🌱 greenpt/deepseek-v4.1-flash",
+          "contextWindow": 1000000,
+          "input": ["text", "image"],
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none" },
+          "cost": { "input": 0.3811, "output": 1.5348, "cacheRead": 0.0423, "cacheWrite": 0.3811 }
+        },
+        {
+          "id": "greenpt/glm-5.3-flash",
+          "name": "🌱 greenpt/glm-5.3-flash",
+          "contextWindow": 1000000,
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none" },
+          "cost": { "input": 0.1164, "output": 0.4657, "cacheRead": 0.0233, "cacheWrite": 0.1164 }
+        },
+        {
+          "id": "greenpt/glm-5.3",
+          "name": "🌱 greenpt/glm-5.3",
+          "contextWindow": 1000000,
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none" },
+          "cost": { "input": 1.1644, "output": 4.6574, "cacheRead": 0.2911, "cacheWrite": 1.1644 }
+        },
+        {
+          "id": "greenpt/kimi-k3.1-pro",
+          "name": "🌱 greenpt/kimi-k3.1-pro",
+          "contextWindow": 1000000,
+          "input": ["text", "image"],
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none" },
+          "cost": { "input": 2.2864, "output": 11.4318, "cacheRead": 0.254, "cacheWrite": 2.2864 }
+        },
+        {
+          "id": "tinfoil/deepseek-v4-1-flash",
+          "name": "🔒 tinfoil/deepseek-v4-1-flash",
+          "contextWindow": 1000000,
+          "input": ["text", "image"],
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none", "minimal": null, "medium": null, "xhigh": "xhigh", "max": "max" },
+          "cost": { "input": 0.6, "output": 1.45, "cacheRead": 0.01, "cacheWrite": 0.6 }
+        },
+        {
+          "id": "tinfoil/glm-5.3",
+          "name": "🔒 tinfoil/glm-5.3",
+          "contextWindow": 1000000,
+          "reasoning": true,
+          "thinkingLevelMap": { "minimal": null, "medium": null, "xhigh": null, "max": "max" },
+          "cost": { "input": 1.8, "output": 5.75, "cacheRead": 0.45, "cacheWrite": 1.8 }
+        },
+        {
+          "id": "tinfoil/inkling-2-small",
+          "name": "🔒 tinfoil/inkling-2-small",
+          "contextWindow": 524288,
+          "input": ["text", "image"],
+          "reasoning": true,
+          "thinkingLevelMap": { "off": "none", "xhigh": "xhigh", "max": "max" },
+          "cost": { "input": 0.3, "output": 1.0, "cacheRead": 0.03, "cacheWrite": 0.3 }
+        },
+        {
+          "id": "tinfoil/gpt-oss-120b",
+          "name": "🔒 tinfoil/gpt-oss-120b",
+          "contextWindow": 131072,
+          "reasoning": true,
+          "thinkingLevelMap": { "minimal": null, "xhigh": null, "max": null },
+          "cost": { "input": 0.15, "output": 0.6, "cacheRead": 0.15, "cacheWrite": 0.15 }
+        },
+        {
+          "id": "regolo/apertus-70b",
+          "name": "🌱 regolo/apertus-70b",
+          "contextWindow": 262144,
+          "input": ["text", "image"],
+          "reasoning": false,
+          "cost": { "input": 1.0585, "output": 3.5989, "cacheRead": 1.0585, "cacheWrite": 1.0585 }
+        },
+        {
+          "id": "regolo/qwen3.5-122b",
+          "name": "🌱 regolo/qwen3.5-122b",
+          "contextWindow": 262144,
+          "input": ["text", "image"],
+          "reasoning": false,
+          "cost": { "input": 0.6351, "output": 3.5989, "cacheRead": 0.6351, "cacheWrite": 0.6351 }
+        },
+        {
+          "id": "regolo/gemma4-31b",
+          "name": "🌱 regolo/gemma4-31b",
+          "contextWindow": 262144,
+          "input": ["text", "image"],
+          "reasoning": false,
+          "cost": { "input": 0.4234, "output": 0.6351, "cacheRead": 0.4234, "cacheWrite": 0.4234 }
+        },
+        {
+          "id": "regolo/mistral-small-4-119b",
+          "name": "🌱 regolo/mistral-small-4-119b",
+          "contextWindow": 262144,
+          "input": ["text", "image"],
+          "reasoning": false,
+          "cost": { "input": 0.2117, "output": 0.741, "cacheRead": 0.2117, "cacheWrite": 0.2117 }
+        }
       ]
     }
   }

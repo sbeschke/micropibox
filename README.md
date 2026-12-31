@@ -118,7 +118,56 @@ directory of metadata, so nothing about a provider is hardcoded in the launcher:
 - `models.json` — optional. If present it is pi's model list for the provider
   and is copied into the guest verbatim; if absent, pi uses its own built-in
   catalog for that provider, which stays current with pi. Only `inference-coop`
-  pins a list (it is not a pi built-in).
+  pins a list (it is not a pi built-in); see [its model list](#inferencecoop-models).
+
+### inference.coop models
+
+`guest/providers/inference-coop/models.json` pins the co-op's chat models: the
+twelve provider-prefixed ids from the [model list](https://docs.inference.coop/guides/models/)
+plus the four stable aliases (`deepseek-flash-green`, `glm-flash-green`,
+`deepseek-flash-tee`, `glm-tee`), each with the context window, image input,
+thinking levels and price the docs publish. The aliases are kept because the
+co-op re-points them when a provider retires a model, so a config that pins one
+survives the transition; the pinned ids give you an exact model version.
+
+The list is hand-written because the API cannot supply it: `GET /v1/models`
+returns ids only (`{id, object, created, owned_by}`), while every field pi needs
+comes from that docs page. What the API is good for is detecting rotation:
+
+```sh
+node tools/check-inference-coop-models.mjs              # compare with the gateway
+node tools/check-inference-coop-models.mjs --json       # the same, machine-readable
+```
+
+It reads the key from `INFERENCE_COOP_API_KEY` or the keyring item
+`micropibox --store-key` writes, names ids the gateway serves that the file
+lacks and ids the file pins that the gateway dropped, and never prints the key.
+After a rotation, update the docs-derived fields by hand, then recreate the
+sandbox — microsandbox applies config only when it creates one.
+
+Two things the file deliberately does not contain:
+
+- **Prices are pinned conversions.** pi wants USD per 1M tokens; the co-op
+  prices Tinfoil in USD but GreenPT and Regolo in EUR (billed at the ECB daily
+  rate). The EUR rows are converted at the **ECB reference rate of 2026-12-31
+  (1 EUR = 1.0585 USD)** and rounded to four decimals, so they are stable for
+  reading a session's cost but not a billing statement — your actual usage draws
+  on the monthly allowance. Re-pin the rate deliberately (and update this line)
+  rather than letting the numbers drift. Where the docs print `—` for a cached
+  input price, and for cache writes, which the co-op does not price separately,
+  the entry repeats the input rate instead of claiming a discount.
+- **Models pi cannot carry.** Embeddings (`greenpt/green-embeddings`,
+  `greenpt/qwen3-embedding-8b`, `tinfoil/qwen-embed-text`,
+  `tinfoil/nomic-embed-text`), speech (`tinfoil/whisper-large-v3-turbo`,
+  `tinfoil/voxtral-small-24b`, `tinfoil/voxtral-tts`) and image generation
+  (`regolo/qwen-image`) need model types pi does not have for this endpoint (its
+  image APIs are OpenRouter-only), and the two decision models (`metis`,
+  `clef-flash`) are classifier models that only codemode can call. They are
+  listed in `NOT_PINNABLE` in the check script, so a new id still shows up as a
+  decision to make instead of noise.
+
+Output limits (`maxTokens`) are left at pi's default: the co-op's page publishes
+context windows but no per-model output cap.
 
 ### Presets
 
@@ -309,6 +358,9 @@ microsandbox and launch again.
 
 The provider rendering, the presets and the registration flow have offline
 smoke tests (no sandbox, no key, a stub `secret-tool`): `bash tests/providers.sh`.
+They include the `inference.coop` model list checked against a saved
+`/v1/models` body (`tools/fixtures/inference-coop-models.json`), so the suite
+needs `node` for those checks and skips them without it.
 
 ## Secrets
 
